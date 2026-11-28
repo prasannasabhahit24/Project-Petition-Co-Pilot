@@ -1,0 +1,27 @@
+# Petition Co-Pilot: `docker compose up --build` then open http://localhost:3000
+# Works with no configuration (demo mode). Put OPENAI_API_KEY in .env for full AI extraction.
+services:
+  backend:
+    build: ./backend
+    environment:
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      OPENAI_FALLBACK_MODELS: ${OPENAI_FALLBACK_MODELS:-gpt-6-luna,gpt-5.4-mini}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-25}
+      MAX_FOLLOWUPS: ${MAX_FOLLOWUPS:-5}
+      PDF_FOOTER_NOTE: ${PDF_FOOTER_NOTE:-1}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped

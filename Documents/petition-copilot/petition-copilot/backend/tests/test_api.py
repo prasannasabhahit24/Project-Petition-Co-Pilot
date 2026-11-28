@@ -1,0 +1,296 @@
+import json
+
+import httpx
+import openai
+import pytest
+from fastapi.testclient import TestClient
+
+from app import config, llm, main
+from app.docs import DOC_TYPES, required_keys
+from app.samples import SAMPLES
+
+client = TestClient(main.app)
+
+
+@pytest.fixture(autouse=True)
+def demo_mode(monkeypatch):
+    monkeypatch.setattr(config, "OPENAI_API_KEY", "")
+    yield
+
+
+def extract(doc="name_mismatch", lang="en", utterance="x", mode="story", fields=None, **kw):
+    body = dict(doc_type=doc, language=lang, utterance=utterance, mode=mode, fields=fields or {}, **kw)
+    r = client.post("/api/extract", json=body)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def sample_story(doc, lang):
+    sid = f"{doc}:{lang}"
+    return extract(doc, lang, SAMPLES[sid]["transcript"], sample_id=sid)
+
+
+# ---------------------------------------------------------------- flow / follow-ups
+def test_health_and_config():
+    assert client.get("/api/health").json()["mode"] == "demo"
+    cfg = client.get("/api/config").json()
+    assert set(cfg["doc_types"]) == {"name_mismatch", "address_declaration", "govt_application"}
+    assert len(cfg["samples"]) == 9
+    assert cfg["rules"]["max_followups"] == 5
+
+
+def test_sample_story_leaves_gaps_and_asks_in_fixed_order():
+    res = sample_story("name_mismatch", "en")
+    f = res["fields"]
+    assert f["full_name"]["value"] == "Ramesh Kumar" and f["full_name"]["status"] == "UNCONFIRMED"
+    assert f["father_or_spouse_name"]["status"] == "MISSING"
+    assert res["missing_required"] == ["father_or_spouse_name", "relation", "age"]
+    assert res["next_question"]["key"] == "father_or_spouse_name"
+    assert res["question_reason"] == "ask"
+
+
+def test_follow_up_answers_then_complete():
+    res = sample_story("name_mismatch", "en")
+    asked = []
+    for key, said in [("father_or_spouse_name", "Venkatappa Gowda"), ("relation", "I am the son"), ("age", "34")]:
+        assert res["next_question"]["key"] == key
+        asked.append(key)
+        res = extract(utterance=said, mode="answer", focus_field=key, fields=res["fields"], asked_keys=asked,
+                      followups_done=len(asked))
+    assert res["missing_required"] == [] and res["question_reason"] == "complete"
+    assert res["fields"]["relation"]["value"] == "S/o"
+    assert res["fields"]["age"]["value"] == "34"
+
+
+def test_followup_limit_is_enforced():
+    res = extract("name_mismatch", "en", "nothing useful", fields={})
+    assert res["question_reason"] == "ask"
+    res = client.post("/api/refresh", json=dict(doc_type="name_mismatch", language="en", fields={},
+                                                 asked_keys=["a"], followups_done=5)).json()
+    assert res["next_question"] is None and res["question_reason"] == "limit"
+
+
+def test_already_asked_field_is_not_asked_again():
+    res = client.post("/api/refresh", json=dict(doc_type="govt_application", language="kn", fields={},
+                                                 asked_keys=["full_name"], followups_done=1)).json()
+    assert res["next_question"]["key"] == "address"
+    assert "ನಿಮ್ಮ" in res["next_question"]["text"]  # question comes back in the citizen's language
+
+
+def test_free_speech_in_demo_mode_gives_honest_notice():
+    res = extract(utterance="some free speech")
+    assert res["notice"] and "OPENAI_API_KEY" in res["notice"]
+    assert res["updated_keys"] == []
+
+
+# ---------------------------------------------------------------- validation
+def test_native_digits_and_validation():
+    res = extract("govt_application", "kn", "೯೮೭೬೫೪೩೨೧೦", mode="answer", focus_field="phone")
+    assert res["fields"]["phone"]["value"] == "9876543210" and not res["fields"]["phone"]["issues"]
+    bad = extract("govt_application", "en", "12345", mode="answer", focus_field="phone")
+    assert bad["fields"]["phone"]["issues"] and bad["fields"]["phone"]["low_confidence"]
+    age = extract("name_mismatch", "hi", "३४", mode="answer", focus_field="age")
+    assert age["fields"]["age"]["value"] == "34"
+    age = extract("name_mismatch", "en", "340", mode="answer", focus_field="age")
+    assert age["fields"]["age"]["issues"]
+
+
+def test_pin_code_note_and_identical_names_issue():
+    res = sample_story("name_mismatch", "hi")
+    assert any("PIN" in n for n in res["fields"]["address"]["notes"])  # soft warning, not a blocker
+    res = extract("name_mismatch", "en", "Ramesh Kumar", mode="answer", focus_field="name_variant_b",
+                  fields=sample_story("name_mismatch", "en")["fields"])
+    assert any("identical" in i for i in res["fields"]["name_variant_b"]["issues"])
+
+
+def test_writer_edit_is_never_overwritten():
+    res = sample_story("name_mismatch", "en")
+    fields = res["fields"]
+    fields["full_name"].update(value="Ramesh K Kumar", locked=True)
+    res2 = extract(utterance="my name is Somebody Else", mode="correction", focus_field="full_name", fields=fields)
+    assert res2["fields"]["full_name"]["value"] == "Ramesh K Kumar"
+
+
+def test_low_stt_confidence_flags_value():
+    res = extract("govt_application", "en", "Mahesh Gowda", mode="answer", focus_field="full_name",
+                  stt_confidence=0.5)
+    assert res["fields"]["full_name"]["low_confidence"] is True
+
+
+# ---------------------------------------------------------------- read-back
+def test_readback_reads_numbers_digit_by_digit_and_spells_uncertain_names():
+    res = sample_story("name_mismatch", "en")
+    fields = res["fields"]
+    fields["address"]["value"] = "12, Gandhi Nagar, Tumakuru, 572101"
+    fields["full_name"]["low_confidence"] = True
+    rb = client.post("/api/readback", json=dict(doc_type="name_mismatch", language="en", fields=fields)).json()
+    assert "5 7 2 1 0 1" in rb["text"]
+    assert "R a m e s h" in rb["text"]  # spelled out
+    assert rb["text"].startswith("I have prepared a draft based on what you told me")
+    assert rb["text"].endswith("Is this correct?")
+
+
+def test_readback_in_kannada_and_only_changed_keys():
+    res = sample_story("address_declaration", "kn")
+    rb = client.post("/api/readback", json=dict(doc_type="address_declaration", language="kn", fields=res["fields"],
+                                                 only_keys=["relation"])).json()
+    assert [ln["key"] for ln in rb["lines"]] == ["relation"]
+    assert "ಮಗಳು" in rb["text"] and "D/o" not in rb["text"]
+    assert rb["text"].endswith("ಇದು ಸರಿಯೇ?")
+
+
+# ---------------------------------------------------------------- documents and approval gate
+def doc_payload(doc, doc_lang="en", **over):
+    fields = {
+        "name_mismatch": dict(full_name="Ramesh Kumar", name_variant_a="Ramesh Kumar", document_a="Aadhaar card",
+                              name_variant_b="Ramesha K", document_b="school certificate",
+                              father_or_spouse_name="Venkatappa", relation="S/o", age="34",
+                              address="12, Gandhi Nagar, Tumakuru, 572101", purpose="passport application"),
+        "address_declaration": dict(full_name="Lakshmi Devi", father_or_spouse_name="Venkatappa", relation="D/o",
+                                    age="30", address="45, Ward 3, Hosakote, 562114", residing_since="January 2019",
+                                    purpose="gas connection"),
+        "govt_application": dict(full_name="Mahesh Gowda", address="Kodihalli, 562160", phone="9876543210",
+                                 subject="Street light repair", request_details="The street light is off."),
+    }[doc]
+    p = dict(doc_type=doc, doc_language=doc_lang, office="tahsildar", place="Tumakuru", date="2026-11-28",
+             doc_fields=fields, statuses={k: "CONFIRMED" for k in fields}, citizen_confirmed=True, writer_approved=True)
+    p.update(over)
+    return p
+
+
+def test_pdf_refused_without_both_confirmations():
+    for over in (dict(citizen_confirmed=False), dict(writer_approved=False)):
+        r = client.post("/api/pdf", json=doc_payload("name_mismatch", **over))
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "APPROVAL_REQUIRED"
+
+
+def test_pdf_refused_when_fields_missing_or_unconfirmed():
+    p = doc_payload("name_mismatch")
+    p["doc_fields"]["age"] = ""
+    r = client.post("/api/pdf", json=p)
+    assert r.status_code == 409 and r.json()["detail"]["fields"] == ["age"]
+    p = doc_payload("name_mismatch")
+    p["statuses"]["address"] = "UNCONFIRMED"
+    r = client.post("/api/pdf", json=p)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "UNCONFIRMED_FIELDS"
+
+
+@pytest.mark.parametrize("doc", list(DOC_TYPES))
+@pytest.mark.parametrize("lang", ["en", "hi", "kn"])
+def test_pdf_renders_for_every_document_and_language(doc, lang):
+    r = client.post("/api/pdf", json=doc_payload(doc, lang))
+    assert r.status_code == 200, r.text
+    assert r.content[:5] == b"%PDF-" and len(r.content) > 3000
+    assert r.headers["x-document-id"].startswith("PC-")
+
+
+def test_preview_escapes_html_and_is_deterministic():
+    p = doc_payload("govt_application")
+    p["doc_fields"]["subject"] = "<script>alert(1)</script>"
+    a = client.post("/api/preview", json=p).json()
+    b = client.post("/api/preview", json=p).json()
+    assert "<script>alert" not in a["html"] and "&lt;script&gt;" in a["html"]
+    assert a["doc_id"] == b["doc_id"]
+    p["doc_fields"]["subject"] = "Changed"
+    assert client.post("/api/preview", json=p).json()["doc_id"] != a["doc_id"]
+
+
+def test_optional_paragraph_only_when_field_present():
+    p = doc_payload("address_declaration")
+    assert "previous address" not in client.post("/api/preview", json=p).json()["html"]
+    p["doc_fields"]["previous_address"] = "12 MG Road"
+    assert "previous address" in client.post("/api/preview", json=p).json()["html"]
+
+
+# ---------------------------------------------------------------- OpenAI path (fake client, no network)
+def test_llm_extraction_merge_and_validation(monkeypatch):
+    monkeypatch.setattr(config, "OPENAI_API_KEY", "sk-test")
+    calls = {}
+
+    def fake_chat(system, user, name, schema):
+        calls["payload"] = json.loads(user)
+        return {"fields": [
+            {"key": "full_name", "value": "Ramesh Kumar", "confidence": 0.95, "source_quote": "Ramesh Kumar"},
+            {"key": "age", "value": "३४", "confidence": 0.9, "source_quote": "34"},
+            {"key": "phone", "value": "bogus", "confidence": 0.9, "source_quote": None},  # not a field of this doc
+            {"key": "purpose", "value": None, "confidence": 0.0, "source_quote": None},
+        ]}
+
+    monkeypatch.setattr(llm, "_chat_json", fake_chat)
+    fields = {"address": dict(value="Old address 560001", locked=True, status="UNCONFIRMED")}
+    res = extract(utterance="I am Ramesh Kumar, 34", fields=fields)
+    assert res["mode"] == "live"
+    assert res["fields"]["full_name"]["value"] == "Ramesh Kumar" and res["fields"]["age"]["value"] == "34"
+    assert res["fields"]["purpose"]["status"] == "MISSING"
+    assert calls["payload"]["locked_fields"] == ["address"]
+    assert "phone" not in res["fields"]
+
+
+def test_finalize_never_lets_the_model_change_numbers(monkeypatch):
+    monkeypatch.setattr(config, "OPENAI_API_KEY", "sk-test")
+
+    def fake_chat(system, user, name, schema):
+        return {"fields": [
+            {"key": "address", "value": "ತುಮಕೂರು, 572102", "confidence": 1, "source_quote": None},  # digit changed
+            {"key": "purpose", "value": "ಪಾಸ್ಪೋರ್ಟ್ ಅರ್ಜಿ", "confidence": 1, "source_quote": None},
+        ]}
+
+    monkeypatch.setattr(llm, "_chat_json", fake_chat)
+    body = dict(doc_type="name_mismatch", spoken_language="en", doc_language="kn", fields={
+        "address": dict(value="Tumakuru, 572101", status="CONFIRMED"),
+        "purpose": dict(value="passport application", status="CONFIRMED"),
+        "age": dict(value="34", status="CONFIRMED"),
+    })
+    out = client.post("/api/finalize", json=body).json()
+    assert out["doc_fields"]["address"] == "Tumakuru, 572101"  # original kept
+    assert out["notes"]["address"]
+    assert out["doc_fields"]["purpose"] == "ಪಾಸ್ಪೋರ್ಟ್ ಅರ್ಜಿ"
+    assert out["doc_fields"]["age"] == "34"
+
+
+def test_finalize_falls_back_when_ai_down(monkeypatch):
+    monkeypatch.setattr(config, "OPENAI_API_KEY", "sk-test")
+    monkeypatch.setattr(llm, "_chat_json", lambda *a, **k: (_ for _ in ()).throw(llm.LLMUnavailable("down")))
+    body = dict(doc_type="govt_application", spoken_language="en", doc_language="en",
+                fields={"full_name": dict(value="Mahesh", status="CONFIRMED")})
+    r = client.post("/api/finalize", json=body)
+    assert r.status_code == 200 and r.json()["doc_fields"]["full_name"] == "Mahesh" and r.json()["notes"]["_"]
+
+
+def test_extract_returns_503_when_ai_down(monkeypatch):
+    monkeypatch.setattr(config, "OPENAI_API_KEY", "sk-test")
+    monkeypatch.setattr(llm, "_chat_json", lambda *a, **k: (_ for _ in ()).throw(llm.LLMUnavailable("down")))
+    r = client.post("/api/extract", json=dict(doc_type="name_mismatch", language="en", utterance="hello"))
+    assert r.status_code == 503 and r.json()["detail"]["code"] == "LLM_UNAVAILABLE"
+
+
+def test_model_fallback_when_default_is_retired(monkeypatch):
+    monkeypatch.setattr(config, "OPENAI_API_KEY", "sk-test")
+    monkeypatch.setattr(config, "OPENAI_MODEL", "retired-model")
+    monkeypatch.setattr(config, "OPENAI_FALLBACK_MODELS", ["new-model"])
+    monkeypatch.setattr(llm, "_working_model", None)
+    tried = []
+
+    class FakeCompletions:
+        def create(self, model, **kw):
+            tried.append(model)
+            if model == "retired-model":
+                req = httpx.Request("POST", "http://x")
+                raise openai.NotFoundError("model not found", response=httpx.Response(404, request=req), body=None)
+            msg = type("M", (), {"content": json.dumps({"fields": []})})
+            return type("R", (), {"choices": [type("C", (), {"message": msg})]})
+
+    fake = type("C", (), {"chat": type("Ch", (), {"completions": FakeCompletions()})})
+    monkeypatch.setattr(llm, "_get_client", lambda: fake)
+    llm.extract("name_mismatch", "en", "hi", "story", None, {}, [])
+    assert tried == ["retired-model", "new-model"]
+    llm.extract("name_mismatch", "en", "hi", "story", None, {}, [])
+    assert tried[-1] == "new-model" and tried.count("retired-model") == 1  # remembered the working model
+
+
+def test_every_required_field_has_questions_in_all_languages():
+    from app.docs import FIELDS
+    for dt in DOC_TYPES:
+        for k in required_keys(dt):
+            assert all(FIELDS[k]["q"].get(l) for l in ("en", "hi", "kn")), k
+            assert all(FIELDS[k]["label"].get(l) for l in ("en", "hi", "kn")), k

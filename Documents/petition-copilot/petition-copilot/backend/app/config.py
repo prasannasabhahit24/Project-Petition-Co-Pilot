@@ -1,0 +1,29 @@
+"""Runtime configuration, all from environment variables (see .env.example)."""
+import os
+
+
+def _bool(name: str, default: bool) -> bool:
+    v = os.getenv(name)
+    if v is None or v.strip() == "":
+        return default
+    return v.strip().lower() not in ("0", "false", "no", "off")
+
+
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "").strip() or "gpt-4o-mini"
+# Tried in order if OPENAI_MODEL is unknown / retired for this account.
+OPENAI_FALLBACK_MODELS = [
+    m.strip()
+    for m in (os.getenv("OPENAI_FALLBACK_MODELS", "") or "gpt-6-luna,gpt-5.4-mini").split(",")
+    if m.strip()
+]
+OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "").strip() or None
+LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "25"))
+
+# Product rules (starting values, tune against real test audio)
+MAX_FOLLOWUPS = int(os.getenv("MAX_FOLLOWUPS", "5"))
+LOW_CONFIDENCE_THRESHOLD = float(os.getenv("LOW_CONFIDENCE_THRESHOLD", "0.85"))
+STT_MIN_CONFIDENCE = float(os.getenv("STT_MIN_CONFIDENCE", "0.6"))
+STT_LOW_CONFIDENCE = float(os.getenv("STT_LOW_CONFIDENCE", "0.75"))
+
+PDF_FOOTER_NOTE = _bool("PDF_FOOTER_NOTE", True)

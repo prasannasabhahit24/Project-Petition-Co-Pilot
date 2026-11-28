@@ -1,0 +1,154 @@
+// Voice layer: browser speech recognition (Chrome / Edge) and browser text-to-speech.
+// Nothing here stores audio. Recognition is done by the browser's own speech service.
+
+const SR = typeof window !== 'undefined' ? (window.SpeechRecognition || window.webkitSpeechRecognition) : null
+export const speechSupported = !!SR
+export const ttsSupported = typeof window !== 'undefined' && 'speechSynthesis' in window
+
+// Chrome reports confidence 0 when it has no score for a language: treat that as "unknown", not "bad".
+const normConf = (c) => (typeof c === 'number' && c > 0 ? c : null)
+
+let active = null // the one-shot recognition in progress, so it can be cancelled
+
+export function stopListening() {
+  if (active) active.finish({ error: 'aborted' })
+}
+
+/** Listen for one phrase. Resolves {text, confidence} or {error}. Never rejects. */
+export function listenOnce(lang, { onInterim, timeoutMs = 12000 } = {}) {
+  return new Promise((resolve) => {
+    if (!SR) return resolve({ error: 'unsupported' })
+    stopListening()
+    const rec = new SR()
+    rec.lang = lang
+    rec.interimResults = true
+    rec.continuous = false
+    rec.maxAlternatives = 1
+    let done = false
+    let text = ''
+    let conf = null
+    const finish = (r) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      if (active && active.rec === rec) active = null
+      try { rec.stop() } catch { /* already stopped */ }
+      resolve(r)
+    }
+    const result = () => (text ? { text, confidence: conf } : { error: 'no-speech' })
+    const timer = setTimeout(() => finish(result()), timeoutMs)
+    rec.onresult = (e) => {
+      let interim = ''
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const r = e.results[i]
+        if (r.isFinal) {
+          text = (text + ' ' + r[0].transcript).trim()
+          conf = normConf(r[0].confidence)
+        } else interim += r[0].transcript
+      }
+      if (onInterim) onInterim((text + ' ' + interim).trim())
+    }
+    rec.onerror = (e) => finish(text ? { text, confidence: conf } : { error: e.error || 'error' })
+    rec.onend = () => finish(result())
+    active = { rec, finish }
+    try { rec.start() } catch { finish({ error: 'error' }) }
+  })
+}
+
+/** Continuous listening for the citizen's story. Restarts itself when the browser ends a session. */
+export function createContinuous(lang, { onText, onInterim, onError, onEnd }) {
+  if (!SR) return null
+  let rec = null
+  let wanted = false
+  const start = () => {
+    stopListening()
+    wanted = true
+    rec = new SR()
+    rec.lang = lang
+    rec.continuous = true
+    rec.interimResults = true
+    rec.onresult = (e) => {
+      let interim = ''
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const r = e.results[i]
+        if (r.isFinal) onText(r[0].transcript.trim(), normConf(r[0].confidence))
+        else interim += r[0].transcript
+      }
+      onInterim(interim)
+    }
+    rec.onerror = (e) => {
+      if (e.error === 'no-speech' || e.error === 'aborted') return
+      wanted = false
+      onError(e.error || 'error')
+    }
+    rec.onend = () => {
+      if (wanted) {
+        try { rec.start() } catch { wanted = false; onEnd() }
+      } else onEnd()
+    }
+    try { rec.start() } catch { wanted = false; onError('error') }
+  }
+  const stop = () => {
+    wanted = false
+    try { rec && rec.stop() } catch { /* ignore */ }
+  }
+  return { start, stop }
+}
+
+// ---------------------------------------------------------------- text to speech
+function voices() {
+  return new Promise((resolve) => {
+    const v = window.speechSynthesis.getVoices()
+    if (v.length) return resolve(v)
+    const t = setTimeout(() => resolve(window.speechSynthesis.getVoices()), 800)
+    window.speechSynthesis.onvoiceschanged = () => { clearTimeout(t); resolve(window.speechSynthesis.getVoices()) }
+  })
+}
+
+function chunks(text) {
+  // Chrome cuts long utterances short, so speak sentence by sentence.
+  return text.split(/(?<=[.?!।])\s+/).map((s) => s.trim()).filter(Boolean)
+}
+
+export function cancelSpeech() {
+  if (ttsSupported) window.speechSynthesis.cancel()
+}
+
+/** Speak text. Resolves {spoken:boolean, reason?}. Never rejects; if no voice exists for the language the text is simply shown. */
+export async function speak(text, lang) {
+  if (!ttsSupported) return { spoken: false, reason: 'unsupported' }
+  const all = await voices()
+  const short = lang.slice(0, 2).toLowerCase()
+  const voice = all.find((v) => v.lang.replace('_', '-').toLowerCase() === lang.toLowerCase())
+    || all.find((v) => v.lang.toLowerCase().startsWith(short))
+  if (!voice) return { spoken: false, reason: 'no-voice' }
+  window.speechSynthesis.cancel()
+  for (const part of chunks(text)) {
+    const ok = await new Promise((resolve) => {
+      const u = new SpeechSynthesisUtterance(part)
+      u.lang = voice.lang
+      u.voice = voice
+      u.rate = 0.92
+      const t = setTimeout(() => resolve(false), 4000 + part.length * 120)
+      u.onend = () => { clearTimeout(t); resolve(true) }
+      u.onerror = () => { clearTimeout(t); resolve(false) }
+      window.speechSynthesis.speak(u)
+    })
+    if (!ok) return { spoken: false, reason: 'error' }
+  }
+  return { spoken: true }
+}
+
+/** 'yes' | 'no' | null for a short spoken reply, using the configured word lists. */
+export function classify(text, yesWords = [], noWords = []) {
+  const t = text.toLowerCase().replace(/[.,!?।]/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!t || t.split(' ').length > 4) return null
+  const words = t.split(' ')
+  const has = (list) => list.some((w) => {
+    const lw = w.toLowerCase()
+    return lw.includes(' ') ? t.includes(lw) : words.includes(lw)
+  })
+  if (has(noWords)) return 'no' // check "no" first so "not correct" is not read as "correct"
+  if (has(yesWords)) return 'yes'
+  return null
+}
