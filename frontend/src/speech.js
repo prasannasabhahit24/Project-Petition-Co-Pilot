@@ -1,5 +1,8 @@
 // Voice layer: browser speech recognition (Chrome / Edge) and browser text-to-speech.
-// Nothing here stores audio. Recognition is done by the browser's own speech service.
+// Recognition is done by the browser's own speech service. Browsers cannot tell which language is spoken: the
+// recogniser transcribes in the one language it is set to (rec.lang), and other speech comes back as confident
+// wrong-language text. So each utterance is also recorded here, in memory only, for the server's local language
+// check, and can be transcribed again in the right language (startCapture / transcribeAudio). Nothing is saved.
 
 const SR = typeof window !== 'undefined' ? (window.SpeechRecognition || window.webkitSpeechRecognition) : null
 export const speechSupported = !!SR
@@ -14,8 +17,20 @@ export function stopListening() {
   if (active) active.finish({ error: 'aborted' })
 }
 
-/** Listen for one phrase. Resolves {text, confidence} or {error}. Never rejects. */
-export function listenOnce(lang, { onInterim, timeoutMs = 12000 } = {}) {
+/** Listen for one phrase. Resolves {text, confidence, lang, audio} or {error, lang, audio}. Never rejects.
+ *  capture: also record the phrase (audio = Blob | null) for the language check. */
+export async function listenOnce(lang, { onInterim, timeoutMs = 12000, capture = false } = {}) {
+  const cap = capture ? await startCapture() : null
+  const r = await listenOnceRaw(lang, { onInterim, timeoutMs })
+  const audio = cap ? await cap.stop() : null
+  if (cap && r.error === 'audio-capture') { // this device cannot record and recognise at the same time
+    captureOff = true
+    return { ...(await listenOnceRaw(lang, { onInterim, timeoutMs })), lang, audio: null }
+  }
+  return { ...r, lang, audio }
+}
+
+function listenOnceRaw(lang, { onInterim, timeoutMs }) {
   return new Promise((resolve) => {
     if (!SR) return resolve({ error: 'unsupported' })
     stopListening()
@@ -58,12 +73,13 @@ export function listenOnce(lang, { onInterim, timeoutMs = 12000 } = {}) {
 /** Continuous listening for the citizen's story. Restarts itself when the browser ends a session.
  *  Voice-first: once something has been said, `silenceMs` of quiet calls onSilence (the citizen has finished),
  *  so nobody has to press "stop". */
-export function createContinuous(lang, { onText, onInterim, onError, onEnd, onSilence, silenceMs = 3000 }) {
+export function createContinuous(lang, { onText, onInterim, onError, onEnd, onSilence, silenceMs = 3000, capture = false }) {
   if (!SR) return null
   let rec = null
   let wanted = false
   let heard = false
   let quiet = null
+  let cap = null // Promise of the recording handle (capture), so audio() can hand the recording over
   const armSilence = () => {
     clearTimeout(quiet)
     if (heard && onSilence) quiet = setTimeout(() => { if (wanted) onSilence() }, silenceMs)
@@ -72,6 +88,7 @@ export function createContinuous(lang, { onText, onInterim, onError, onEnd, onSi
     stopListening()
     wanted = true
     heard = false
+    cap = capture ? startCapture(120000) : null
     rec = new SR()
     rec.lang = lang
     rec.continuous = true
@@ -90,6 +107,13 @@ export function createContinuous(lang, { onText, onInterim, onError, onEnd, onSi
     }
     rec.onerror = (e) => {
       if (e.error === 'no-speech' || e.error === 'aborted') return
+      if (e.error === 'audio-capture' && cap) { // cannot record and recognise together here: recognise only
+        captureOff = true
+        const c = cap
+        cap = null
+        c.then((h) => h && h.stop())
+        return // onend restarts the recogniser
+      }
       wanted = false
       onError(e.error || 'error')
     }
@@ -105,7 +129,128 @@ export function createContinuous(lang, { onText, onInterim, onError, onEnd, onSi
     clearTimeout(quiet)
     try { rec && rec.stop() } catch { /* ignore */ }
   }
-  return { start, stop }
+  /** The recording of this session (Blob | null). Call after stop(). */
+  const audio = async () => {
+    const c = cap
+    cap = null
+    const h = c ? await c : null
+    return h ? h.stop() : null
+  }
+  return { start, stop, audio, lang }
+}
+
+// ---------------------------------------------------------------- recording (for the language check)
+const MR = typeof window !== 'undefined' ? window.MediaRecorder : null
+export const captureSupported = !!(MR && typeof navigator !== 'undefined' && navigator.mediaDevices
+  && navigator.mediaDevices.getUserMedia)
+let captureOff = false // set when this device cannot record and recognise at the same time
+
+/** Record the microphone in memory, at most maxMs. Resolves { stop(): Promise<Blob|null> } or null. */
+export async function startCapture(maxMs = 30000) {
+  if (!captureSupported || captureOff) return null
+  let stream
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })
+  } catch { return null }
+  const release = () => stream.getTracks().forEach((t) => t.stop())
+  const mime = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/mp4']
+    .find((m) => MR.isTypeSupported && MR.isTypeSupported(m))
+  let rec
+  try {
+    rec = new MR(stream, mime ? { mimeType: mime, audioBitsPerSecond: 32000 } : undefined)
+  } catch { release(); return null }
+  const parts = []
+  rec.ondataavailable = (e) => { if (e.data && e.data.size) parts.push(e.data) }
+  try { rec.start() } catch { release(); return null }
+  const limit = setTimeout(() => { if (rec.state === 'recording') rec.stop() }, maxMs)
+  let done = null
+  const stop = () => done || (done = new Promise((resolve) => {
+    clearTimeout(limit)
+    const finish = () => {
+      release()
+      resolve(parts.length ? new Blob(parts, { type: rec.mimeType || mime || 'audio/webm' }) : null)
+    }
+    if (rec.state === 'inactive') finish()
+    else {
+      rec.onstop = finish
+      try { rec.stop() } catch { finish() }
+    }
+  }))
+  return { stop }
+}
+
+/** Base64 of a Blob, for sending it in a JSON body. */
+export function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader()
+    fr.onload = () => resolve(String(fr.result).split(',')[1] || '')
+    fr.onerror = () => reject(fr.error)
+    fr.readAsDataURL(blob)
+  })
+}
+
+// Chrome / Edge 135+ can recognise a given audio track (start(track)) instead of the live microphone.
+const chromium = typeof navigator !== 'undefined' ? navigator.userAgent.match(/Chrom(?:e|ium)\/(\d+)/) : null
+export const reTranscribeSupported = !!(SR && chromium && Number(chromium[1]) >= 135
+  && typeof window !== 'undefined' && window.AudioContext)
+
+/** Transcribe a recording again, in `lang` (after the language check found another language). The recording is
+ *  played silently into the recogniser, in real time. Resolves {text, confidence} or {error}. */
+export async function transcribeAudio(blob, lang, { onInterim } = {}) {
+  if (!blob || !reTranscribeSupported) return { error: 'unsupported' }
+  let ctx = null
+  try {
+    ctx = new window.AudioContext()
+    const buf = await ctx.decodeAudioData(await blob.arrayBuffer())
+    const dest = ctx.createMediaStreamDestination()
+    const src = ctx.createBufferSource()
+    src.buffer = buf
+    src.connect(dest) // not to the speakers
+    const track = dest.stream.getAudioTracks()[0]
+    return await new Promise((resolve) => {
+      stopListening()
+      const rec = new SR()
+      rec.lang = lang
+      rec.continuous = true
+      rec.interimResults = true
+      let text = ''
+      let conf = null
+      let done = false
+      const result = () => (text ? { text, confidence: conf } : { error: 'no-speech' })
+      const finish = (r) => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        if (active && active.rec === rec) active = null
+        try { src.stop() } catch { /* ended */ }
+        try { rec.stop() } catch { /* stopped */ }
+        resolve(r)
+      }
+      const timer = setTimeout(() => finish(result()), buf.duration * 1000 + 8000)
+      rec.onresult = (e) => {
+        let interim = ''
+        for (let i = e.resultIndex; i < e.results.length; i++) {
+          const r = e.results[i]
+          if (r.isFinal) {
+            text = (text + ' ' + r[0].transcript).trim()
+            const c = normConf(r[0].confidence)
+            if (c != null) conf = conf == null ? c : Math.min(conf, c)
+          } else interim += r[0].transcript
+        }
+        if (onInterim) onInterim((text + ' ' + interim).trim())
+      }
+      rec.onerror = (e) => finish(text ? result() : { error: e.error || 'error' })
+      rec.onend = () => finish(result())
+      src.onended = () => setTimeout(() => { try { rec.stop() } catch { /* stopped */ } }, 1200)
+      active = { rec, finish }
+      rec.start(track)
+      src.start()
+    })
+  } catch {
+    return { error: 'unsupported' }
+  } finally {
+    if (ctx) ctx.close().catch(() => {})
+  }
 }
 
 // ---------------------------------------------------------------- text to speech

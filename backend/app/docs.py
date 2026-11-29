@@ -240,6 +240,21 @@ MESSAGES = {
         hi="माफ़ कीजिए, मैं सुन नहीं पाया। कृपया वह हिस्सा दोबारा बोलिए।",
         kn="ಕ್ಷಮಿಸಿ, ನನಗೆ ಕೇಳಿಸಲಿಲ್ಲ. ದಯವಿಟ್ಟು ಆ ಭಾಗವನ್ನು ಮತ್ತೊಮ್ಮೆ ಹೇಳಿ.",
     ),
+    # the microphone could not tell which language was spoken (the browser cannot detect it by itself)
+    "lang_unclear": dict(
+        en="Sorry, I could not understand which language you are speaking. Please say it again, or choose your "
+           "language on the screen.",
+        hi="माफ़ कीजिए, मैं समझ नहीं पाया कि आप कौन-सी भाषा बोल रहे हैं। कृपया फिर से बोलिए, या स्क्रीन पर "
+           "अपनी भाषा चुनिए।",
+        kn="ಕ್ಷಮಿಸಿ, ನೀವು ಯಾವ ಭಾಷೆಯಲ್ಲಿ ಮಾತನಾಡುತ್ತಿದ್ದೀರಿ ಎಂದು ನನಗೆ ತಿಳಿಯಲಿಲ್ಲ. ದಯವಿಟ್ಟು ಮತ್ತೊಮ್ಮೆ ಹೇಳಿ, ಅಥವಾ "
+           "ಪರದೆಯ ಮೇಲೆ ನಿಮ್ಮ ಭಾಷೆಯನ್ನು ಆಯ್ಕೆಮಾಡಿ.",
+    ),
+    # the language was detected from the voice, but the recording could not be transcribed again
+    "lang_switched_repeat": dict(
+        en="I will continue in English. Please say that again.",
+        hi="मैं हिन्दी में आगे बात करूँगा। कृपया वह फिर से बोलिए।",
+        kn="ನಾನು ಕನ್ನಡದಲ್ಲಿ ಮುಂದುವರಿಸುತ್ತೇನೆ. ದಯವಿಟ್ಟು ಅದನ್ನು ಮತ್ತೊಮ್ಮೆ ಹೇಳಿ.",
+    ),
     "what_change": dict(
         en="What would you like to change?",
         hi="आप क्या बदलना चाहते हैं?",

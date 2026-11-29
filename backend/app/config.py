@@ -31,6 +31,23 @@ STT_LOW_CONFIDENCE = float(os.getenv("STT_LOW_CONFIDENCE", "0.75"))
 
 PDF_FOOTER_NOTE = _bool("PDF_FOOTER_NOTE", True)
 
+# Spoken-language identification for the microphone (local Whisper via faster-whisper; no key, no paid service).
+# Browsers cannot tell which language is spoken, so each utterance is also checked here. 0 = off (the language
+# then comes from the selector and the transcribed text only). Optional dependency: requirements-voice.txt.
+VOICE_LID = _bool("VOICE_LID", True)
+VOICE_LID_MODEL = os.getenv("VOICE_LID_MODEL", "").strip() or "base"  # tiny | base | small (bigger = better, slower)
+VOICE_LID_MODEL_DIR = os.getenv("VOICE_LID_MODEL_DIR", "").strip()  # empty = the Hugging Face cache
+VOICE_LID_THREADS = int(os.getenv("VOICE_LID_THREADS", "2"))
+# Share of the probability (among en / hi / kn) needed before the recogniser is switched to that language.
+# Per language: Indian-accented English is often scored as part Hindi, so switching *to* Hindi needs more.
+VOICE_LID_THRESHOLDS = {
+    k.strip(): float(v) for k, v in (p.split("=") for p in
+                                     (os.getenv("VOICE_LID_THRESHOLDS", "") or "en=0.75,hi=0.9,kn=0.85").split(",")
+                                     if "=" in p)
+}
+VOICE_LID_MIN_SUPPORT = float(os.getenv("VOICE_LID_MIN_SUPPORT", "0.2"))
+VOICE_LID_MIN_SECONDS = float(os.getenv("VOICE_LID_MIN_SECONDS", "1.0"))  # shorter clips (a name, "yes"): no claim
+
 # Browsers reach the API through the same origin (nginx in Docker, the Vite proxy in development), so CORS is
 # only needed if another site calls the API directly. Comma-separated origins; "*" allows any (not recommended
 # for public hosting). Default: the two local development origins.

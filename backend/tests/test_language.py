@@ -308,3 +308,42 @@ MESSAGES_CLARIFY = {
     "en": "Sorry, I did not understand that clearly. Let me ask again.",
     "hi": "माफ़ कीजिए, मैं ठीक से समझ नहीं पाया। मैं फिर से पूछता हूँ।",
 }
+
+
+# Real Chrome speech-recognition output (measured), which differs from typed text: the Kannada case ending is a
+# separate word ("ಕಾರ್ಡ್ ನಲ್ಲಿ"), and the second half of the sentence drops the word "name".
+SPOKEN_MISMATCH = {
+    "kn": ("ಆಧಾರ್ ಕಾರ್ಡ್ ನಲ್ಲಿ ನನ್ನ ಹೆಸರು ರವಿಕುಮಾರ್ ಎಂದು ಇದೆ ಆದರೆ ಪ್ಯಾನ್ ಕಾರ್ಡ್ ನಲ್ಲಿ ಆರ್ ಕುಮಾರ್ ಎಂದು ಇದೆ",
+           ("ರವಿಕುಮಾರ್", "ಆಧಾರ್ ಕಾರ್ಡ್", "ಆರ್ ಕುಮಾರ್", "ಪ್ಯಾನ್ ಕಾರ್ಡ್")),
+    "hi": ("आधार कार्ड में मेरा नाम रवि कुमार लिखा है लेकिन पैन कार्ड में आर कुमार लिखा है",
+           ("रवि कुमार", "आधार कार्ड", "आर कुमार", "पैन कार्ड")),
+    "en": ("Aadhar card mein mera naam Ravi Kumar likha hai lekin PAN card mein R Kumar likha hai",
+           ("Ravi Kumar", "Aadhar card", "R Kumar", "PAN card")),
+}
+
+
+@pytest.mark.parametrize("lang", ["kn", "hi", "en"])
+def test_spoken_name_mismatch_story_fills_both_documents(lang):
+    text, (va, da, vb, db) = SPOKEN_MISMATCH[lang]
+    res = post("/api/extract", doc_type="name_mismatch", language=lang, mode="story", utterance=text)
+    f = {k: v["value"] for k, v in res["fields"].items()}
+    assert (f["name_variant_a"], f["document_a"], f["name_variant_b"], f["document_b"]) == (va, da, vb, db)
+
+
+def test_a_number_is_never_stored_as_a_name():
+    res = post("/api/extract", doc_type="name_mismatch", language="en", mode="answer",
+               utterance="I am 42 years old", focus_field="full_name", asked_keys=[], followups_done=1)
+    assert res["fields"]["full_name"]["value"] is None
+    assert res["fields"]["age"]["value"] == "42"  # the detail that was said is still used
+
+
+@pytest.mark.parametrize("lang,said,name", [
+    ("en", "my full name is Ravi Kumar son of Mohan Kumar", "Ravi Kumar"),
+    ("en", "My full name is Ravi Kumar, son of Mohan Kumar.", "Ravi Kumar"),
+    ("hi", "मेरा पूरा नाम रवि कुमार है, मैं मोहन कुमार का बेटा हूं", "रवि कुमार"),
+    ("kn", "ನನ್ನ ಪೂರ್ಣ ಹೆಸರು ರವಿ ಕುಮಾರ್", "ರವಿ ಕುಮಾರ್"),
+])
+def test_name_answer_with_lead_in_and_parent(lang, said, name):
+    res = post("/api/extract", doc_type="name_mismatch", language=lang, mode="answer", utterance=said,
+               focus_field="full_name", asked_keys=[], followups_done=1)
+    assert res["fields"]["full_name"]["value"] == name

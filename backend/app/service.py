@@ -71,6 +71,7 @@ _DOC_KN = (r"(?:ಆಧಾರ್|ಪ್ಯಾನ್|ಪಾಸ್‌?ಪೋರ್�
 _DOC_ANY = re.compile(f"{_DOC_EN}|{_DOC_HI}|{_DOC_KN}", re.I)
 _NAME_STOP = r"(?=\s+(?:and|but|in|on|while|whereas)\b|[.,;!?।]|$)"
 # "In my Aadhaar card it is Ravi K", "आधार में मेरा नाम रवि के लिखा है", "ಆಧಾರ್‌ನಲ್ಲಿ ನನ್ನ ಹೆಸರು ರವಿ ಕೆ ಎಂದು ಇದೆ".
+# Speech recognition writes the Kannada case ending as a separate word ("ಆಧಾರ್ ಕಾರ್ಡ್ ನಲ್ಲಿ"): allowed.
 _VARIANT_RES = [
     re.compile(rf"\b(?:in|on)\s+(?:my\s+|the\s+)?(?P<doc>{_DOC_EN})\s*,?\s*(?:(?:my|the)\s+name\s+)?"
                rf"(?:it\s+is|it's|is\s+written\s+as|is\s+spelt|is\s+spelled|is|says|reads|shows|as)\s+(?P<name>[^.,;!?।]+?){_NAME_STOP}",
@@ -78,8 +79,14 @@ _VARIANT_RES = [
     re.compile(rf"(?P<name>(?:[A-Z][\w.]*\s+){{1,5}}?)(?:in|on)\s+(?:my\s+|the\s+)?(?P<doc>{_DOC_EN})\b"),
     re.compile(rf"(?P<doc>{_DOC_HI})\s*(?:में|मे|पर)\s+(?:मेरा\s+)?नाम\s+(?P<name>[^,।.!?]+?)\s+(?:लिखा\s+(?:हुआ\s+)?)?(?:है|हैं)"),
     re.compile(rf"(?P<doc>{_DOC_EN})\s*(?:mein|me|par)\s+(?:mera\s+)?naam\s+(?P<name>[^,.!?]+?)\s+(?:likha\s+)?hai\b", re.I),
-    re.compile(rf"(?P<doc>{_DOC_KN})‌?(?:ನಲ್ಲಿ|ದಲ್ಲಿ|ಯಲ್ಲಿ|ಲ್ಲಿ)\s+(?:ನನ್ನ\s+)?ಹೆಸರು\s+(?P<name>[^,।.!?]+?)\s*"
+    re.compile(rf"(?P<doc>{_DOC_KN})[‌\s]?(?:ನಲ್ಲಿ|ದಲ್ಲಿ|ಯಲ್ಲಿ|ಲ್ಲಿ)\s+(?:ನನ್ನ\s+)?ಹೆಸರು\s+(?P<name>[^,।.!?]+?)\s*"
                r"(?:ಎಂದು\s*)?(?:ಇದೆ|ಬರೆದಿದೆ|ಬರೆಯಲಾಗಿದೆ|ಆಗಿದೆ)"),
+    # the second half of "in A it is X, but in B it is Y" usually drops the word "name": then "written" is needed
+    # ("ಪ್ಯಾನ್ ಕಾರ್ಡ್‌ನಲ್ಲಿ ಆರ್ ಕುಮಾರ್ ಎಂದು ಇದೆ", "पैन कार्ड में आर कुमार लिखा है", "PAN card mein R Kumar likha hai")
+    re.compile(rf"(?P<doc>{_DOC_KN})[‌\s]?(?:ನಲ್ಲಿ|ದಲ್ಲಿ|ಯಲ್ಲಿ|ಲ್ಲಿ)\s+(?P<name>[^,।.!?]+?)\s+ಎಂದು\s*"
+               r"(?:ಇದೆ|ಬರೆದಿದೆ|ಬರೆಯಲಾಗಿದೆ)"),
+    re.compile(rf"(?P<doc>{_DOC_HI})\s*(?:में|मे|पर)\s+(?P<name>[^,।.!?]+?)\s+लिखा\s+(?:हुआ\s+)?(?:है|हैं)"),
+    re.compile(rf"(?P<doc>{_DOC_EN})\s*(?:mein|me|par)\s+(?P<name>[^,.!?]+?)\s+likha\s+hai\b", re.I),
 ]
 # "I am the son of Ramesh Gowda", "मैं रमेश का बेटा हूँ", "ನಾನು ರಾಮಪ್ಪ ಅವರ ಮಗ".
 _PARENT_RES = [
@@ -96,8 +103,12 @@ _REL_CODE = {"son": "S/o", "daughter": "D/o", "wife": "W/o", "husband": "W/o",
              "बेटा": "S/o", "पुत्र": "S/o", "बेटी": "D/o", "पुत्री": "D/o", "पत्नी": "W/o", "पति": "W/o",
              "ಮಗ": "S/o", "ಮಗಳು": "D/o", "ಪತ್ನಿ": "W/o", "ಹೆಂಡತಿ": "W/o", "ಗಂಡನ": "W/o", "ಪತಿಯ": "W/o"}
 # Lead-ins around a bare answer: "It is Ravi K." -> "Ravi K", "रवि के है" -> "रवि के", "ರವಿ ಕೆ ಆಗಿದೆ" -> "ರವಿ ಕೆ".
-_LEAD_IN = re.compile(r"^(?:(?:it\s+is|it's|its|that\s+is|that's|this\s+is|the\s+name\s+is|my\s+name\s+is|"
-                      r"name\s+is|i\s+am|i'm|yes,?)\s+)+", re.I)
+_LEAD_IN = re.compile(r"^(?:(?:it\s+is|it's|its|that\s+is|that's|this\s+is|the\s+name\s+is|"
+                      r"my\s+(?:full\s+)?name\s+is|(?:full\s+)?name\s+is|i\s+am|i'm|yes,?|"
+                      r"मेरा\s+(?:पूरा\s+)?नाम|ನನ್ನ\s+(?:ಪೂರ್ಣ\s+)?ಹೆಸರು)\s+)+", re.I)
+# a name answer ends where the next clause starts: "Ravi Kumar, son of Mohan Kumar", "रवि कुमार है, मैं ..."
+_NAME_END = re.compile(r"[,;।]|\s+(?:son\s+of|daughter\s+of|wife\s+of|[sdw]/o)\b", re.I)
+_NAME_END_AFTER_LEAD_IN = re.compile(r"\s+(?:and|but)\b", re.I)  # only after "my name is ...": not a guess
 _TRAIL = re.compile(r"\s*(?:है|हैं|ಆಗಿದೆ|ಎಂದು\s+ಇದೆ|ಇದೆ)?\s*[.।!?]*\s*$")
 
 
@@ -262,8 +273,15 @@ def _demo_answer(doc_type: str, focus: str, text: str, existing: dict[str, Optio
         if ftype == "choice":
             value = _relation_code(text) if focus == "relation" else None
         elif ftype == "name":
-            bare = _bare(text)
-            value = bare if bare and len(bare.split()) <= 5 else None  # a long sentence is not a name: ask again
+            said = text.strip()
+            rest = _LEAD_IN.sub("", said)
+            head = _NAME_END.split(rest, 1)[0]
+            if rest != said:  # "my name is Ravi Kumar and I live in ..."
+                head = _NAME_END_AFTER_LEAD_IN.split(head, 1)[0]
+            bare = _bare(head)
+            # a long sentence is not a name, and names have no digits ("I am 42 years old" to "your name?"):
+            # leave it empty and ask again rather than store a wrong value
+            value = bare if bare and len(bare.split()) <= 5 and not re.search(r"\d", bare) else None
         elif focus in ("document_a", "document_b"):
             m = _DOC_ANY.search(text)
             value = m.group(0).strip() if m else _bare(text)

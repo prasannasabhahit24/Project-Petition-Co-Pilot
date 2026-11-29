@@ -3,7 +3,12 @@
 # .env.example to .env only to change one. OPENAI_API_KEY is optional (adds live AI extraction).
 services:
   backend:
-    build: ./backend
+    build:
+      context: ./backend
+      args:
+        # local spoken-language detection for the microphone (no key); 0 = smaller image without it
+        VOICE_LID: ${VOICE_LID:-1}
+        VOICE_LID_MODEL: ${VOICE_LID_MODEL:-base}
     environment:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       USE_OPENAI: ${USE_OPENAI:-1}
@@ -16,6 +21,11 @@ services:
       STT_MIN_CONFIDENCE: ${STT_MIN_CONFIDENCE:-0.6}
       STT_LOW_CONFIDENCE: ${STT_LOW_CONFIDENCE:-0.75}
       PDF_FOOTER_NOTE: ${PDF_FOOTER_NOTE:-1}
+      VOICE_LID: ${VOICE_LID:-1}
+      VOICE_LID_MODEL: ${VOICE_LID_MODEL:-base}
+      VOICE_LID_THREADS: ${VOICE_LID_THREADS:-2}
+      VOICE_LID_THRESHOLDS: ${VOICE_LID_THRESHOLDS:-en=0.75,hi=0.9,kn=0.85}
+      VOICE_LID_MIN_SECONDS: ${VOICE_LID_MIN_SECONDS:-1.0}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://localhost:3000}
     # no "ports:": the backend is reachable only through the frontend's /api proxy
     healthcheck:

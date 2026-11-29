@@ -7,6 +7,8 @@ if exist "venv\Scripts\python.exe" goto :run
 echo First run: creating backend\venv and installing the requirements...
 python -m venv venv || goto :fail
 "venv\Scripts\python.exe" -m pip install -r requirements.txt || goto :fail
+echo Installing the optional spoken-language detection (local, no key; ~140 MB model on first use)...
+"venv\Scripts\python.exe" -m pip install -r requirements-voice.txt || echo Voice language detection not installed: the app works without it.
 
 :run
 if defined OPENAI_API_KEY (

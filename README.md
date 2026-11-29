@@ -37,13 +37,14 @@ docker compose up --build
 * Put it behind **HTTPS** (a TLS-terminating reverse proxy or your platform's HTTPS). Browsers allow the microphone only on `https://` or `localhost`.
 * The backend runs as an unprivileged user; nginx sends security headers (CSP, `nosniff`, frame and permissions policies) and limits request size.
 * `CORS_ORIGINS` only matters if another site calls the API directly; the app itself does not need it. Avoid `*`.
-* The app stores no case data or audio on the server; a case lives in the citizen's browser.
+* The app stores no case data or audio on the server; a case lives in the citizen's browser. Each microphone utterance is sent to the backend once for the language check, decoded in memory and discarded.
 
 ### Without Docker (development)
 
 ```bash
 # backend (Python 3.13), port 8000
 cd backend && pip install -r requirements.txt
+pip install -r requirements-voice.txt   # optional: spoken-language detection (downloads a ~140 MB model once)
 uvicorn app.main:app --reload --port 8000
 
 # frontend, port 5173 (proxies /api to :8000)
@@ -65,6 +66,9 @@ PDF generation needs WeasyPrint's Pango/GTK libraries. These are installed in th
 | `LLM_TIMEOUT_SECONDS` | No | `25` | Per-request timeout. |
 | `MAX_FOLLOWUPS` | No | `10` | Maximum follow-up questions per round. |
 | `PDF_FOOTER_NOTE` | No | `1` | `0` removes the "Prepared with AI assistance" line from the PDF footer. |
+| `VOICE_LID` | No | `1` | Spoken-language detection for the microphone (local Whisper model, no key). `0` = off. Also a Docker build argument: `VOICE_LID=0 docker compose up --build` builds a smaller image without it. |
+| `VOICE_LID_MODEL` | No | `base` | `tiny` (75 MB, fastest), `base` (140 MB) or `small` (460 MB, about 6× slower on CPU). |
+| `VOICE_LID_THRESHOLDS` | No | `en=0.75,hi=0.9,kn=0.85` | Confidence needed to switch the conversation to that language. |
 
 Check your key and model: `curl "http://localhost:3000/api/health?deep=true"`.
 
@@ -91,7 +95,22 @@ Check your key and model: `curl "http://localhost:3000/api/health?deep=true"`.
 * **Spoken language** is detected from each utterance (`backend/app/detect.py`). It uses the script (Kannada, Devanagari, Latin), romanised Hindi and Kannada word lists ("mera naam … hai", "nanna hesaru …"), and English function words. Code-mixed speech ("ನನ್ನ Aadhaar card ನಲ್ಲಿ …") is detected by its main language.
 * **Switching mid-conversation:** the co-pilot follows the citizen. Its next question comes in the new language. Short answers (names, numbers, a bare address) never trigger a switch.
 * **Document language** is set once: by the writer, by an explicit request ("write it in Hindi", "ಕನ್ನಡದಲ್ಲಿ ಬರೆಯಿರಿ"), or from the first detected language. After that it **never changes by itself**. If the citizen switches language, the co-pilot asks in the new language whether the document should switch too.
-* **Microphone:** browser speech recognition cannot detect the language by itself. In automatic mode it starts in the device's language and follows once the language is known. The writer can set it with the "Microphone listens in" control. Typed text is always detected.
+* **Microphone:** see "Spoken-language detection" below. The citizen just speaks; nobody has to choose a language first.
+* **Language selector:** optional. A language picked at setup (or with "Microphone listens in") is where the microphone *starts*, a preference rather than a lock: a clearly detected other language is still followed (switching away from a picked language needs a stronger signal). Typed text is always detected.
+
+### Spoken-language detection (microphone)
+
+Browser speech recognition (the Web Speech API) **cannot detect the spoken language**. It transcribes in the one language it is set to, and speech in another language comes back as *confident* wrong-language text. Measured in Chrome with the same Kannada sentence: an `en-IN` recogniser returned "Nanhe Saro Ravi Kumar" with confidence 0.89, a `hi-IN` recogniser returned Devanagari gibberish (0.89), and only `kn-IN` returned the right Kannada text. The recogniser's confidence cannot reveal the mismatch.
+
+So each utterance is checked, key-free and locally:
+
+1. While the browser transcribes, the same utterance is recorded in memory (`MediaRecorder`).
+2. `POST /api/voice/language` runs a small **local Whisper model** (`faster-whisper`, `base`, CPU, int8; no PyTorch, no API key, no network after the model is downloaded once, at Docker build time) that only *identifies* the language among English, Hindi and Kannada (`backend/app/voice.py`).
+3. The transcript is checked too: a recogniser in the wrong language writes the speech phonetically, for example romanised Hindi from `en-IN` ("mera naam … hai") or English in Devanagari / Kannada script from `hi-IN` / `kn-IN` ("माय नेम इस …", "ಮೈ ನೇಮ್ ಈಸ್ …"); `detect.cross_script_language`.
+4. If another language was spoken, the conversation switches to it and the **same recording is transcribed again** in that language (Chrome / Edge 135+ can feed a recorded track into speech recognition), so the citizen does not have to repeat. The new transcript is checked once more. On older browsers the citizen is asked to say it again in the new language.
+5. If the language is unclear, nothing is used: the co-pilot asks to repeat, or to choose the language on screen. **Kannada or Hindi is never silently used as English text.**
+
+Switching never resets the case: collected fields, the story and the pending question stay; the next questions come in the new language. Without the model (`VOICE_LID=0`, or not installed outside Docker) the app works as before, using the transcript checks and the selector.
 
 ### One document, one language
 
@@ -111,7 +130,8 @@ A Hindi document is entirely in Hindi, and the same goes for Kannada and English
 | Accent or dialect errors | The transcript is editable; low-confidence values are flagged *Unsure* and spelled out at read-back |
 | Code-mixed speech (Kannada + English, Hinglish) | Accepted as one stream and detected by its main language; values are translated into the document language at review |
 | Document type unclear from the story | The citizen is asked which document they need (voice or buttons); the writer can also pick it on the right |
-| Citizen switches language | The conversation follows; the document language changes only if confirmed |
+| Citizen switches language | Detected from the voice (and the transcript); the same words are re-transcribed in the new language, and the conversation follows. The document language changes only if confirmed |
+| Spoken language unclear (noise, very short reply, a language other than the three) | Nothing is filled in. "I could not understand which language you are speaking. Please say it again, or choose your language on the screen." |
 | A value cannot be translated (demo mode) | Left as captured, marked on the review screen, PDF blocked until rewritten or explicitly accepted |
 | Misheard numbers | Native-script digits are converted, phone / age / PIN are validated in code (not by the model), and numbers are read digit by digit |
 | Contradiction (identical names in a *name mismatch* affidavit) | Flagged with an explanation |
@@ -137,9 +157,11 @@ A Hindi document is entirely in Hindi, and the same goes for Kannada and English
 ```
 Browser (React + Vite, served by nginx)
   |  Web Speech API: speech-to-text and text-to-speech (browser-provided)
+  |  MediaRecorder: each utterance kept in memory for the language check (and re-transcription)
   |  /api/*  (nginx proxy)
   v
 FastAPI backend (Python 3.13)
+  |- /api/voice/language  which language was spoken: local Whisper language ID + transcript checks; keep / switch / unclear
   |- /api/detect     spoken language, document type, requested document language   (deterministic; model only as tie-breaker)
   |- /api/extract    fields from speech: OpenAI structured output [demo: samples + simple patterns]; language follow; skip
   |- /api/refresh    validation + next follow-up question (deterministic)
@@ -154,7 +176,8 @@ Two containers, no database. A case lives in the browser; a draft is kept in `lo
 
 | Dependency | Used for | Notes |
 |---|---|---|
-| Browser Web Speech API (Chrome / Edge) | Speech recognition and read-back voice | In Chrome the audio is processed by Google's speech service; this app does not record or store audio |
+| Browser Web Speech API (Chrome / Edge) | Speech recognition and read-back voice | In Chrome the audio is processed by Google's speech service |
+| faster-whisper (local, optional) | Which language was spoken | Runs in the backend container on CPU; the `base` model (~140 MB) is downloaded at build time. Audio is decoded in memory and discarded, never stored |
 | OpenAI API (optional) | Field extraction, document wording and translation, classification when the rules cannot decide | Text only; model configurable |
 | WeasyPrint + Noto fonts | PDF rendering with correct Kannada / Devanagari shaping | Runs locally in the backend container |
 
@@ -164,7 +187,7 @@ Two containers, no database. A case lives in the browser; a draft is kept in `lo
 docker compose run --rm backend python -m pytest -q     # or: cd backend && pip install -r requirements.txt && pytest
 ```
 
-110 tests, all passing in Docker:
+All tests pass in Docker:
 
 * `test_api.py`:
   * follow-up order and limits
@@ -178,6 +201,7 @@ docker compose run --rm backend python -m pytest -q     # or: cd backend && pip 
   * full conversations to a finished document in en / hi / kn
   * skip, and language switching (including short answers that must *not* switch)
   * demo-mode free-speech extraction
+* `test_voice.py`: the spoken-language decision rules (with measured Chrome output), the `/api/voice/language` endpoint with and without the model, and the model on silence / non-audio
 * `test_doclang.py`:
   * the mixed-language bug (Kannada + English values in a Hindi document)
   * every sample rendered in every document language with no foreign words in the visible text
@@ -185,14 +209,16 @@ docker compose run --rm backend python -m pytest -q     # or: cd backend && pip 
   * name transliteration
   * API mode: prompt wording, retry, number reordering, fallback when the AI is down
 
-Outside Docker on Windows, the 9 PDF-rendering tests are skipped because WeasyPrint's system libraries are missing; everything else passes. The tests never call OpenAI.
+Outside Docker on Windows, the 9 PDF-rendering tests are skipped because WeasyPrint's system libraries are missing; everything else passes (the 2 voice-model tests are skipped when `requirements-voice.txt` is not installed). The tests never call OpenAI.
 
 ## Known limits (honest list)
 
 * Hindi and Kannada legal wording, questions and translation tables are a first draft. They must be reviewed by a native-speaking petition writer or advocate before real use.
 * The OpenAI path is covered by tests with a fake client; run `/api/health?deep=true` with your own key to confirm it live.
 * **Demo mode cannot translate arbitrary sentences.** Text outside its tables stays as spoken and is flagged for the writer. Names typed in Latin letters are not converted into Hindi or Kannada script without a key. Names converted between Kannada and Hindi script carry a "please check the spelling" note.
-* Browser speech recognition cannot detect the spoken language; the microphone follows once the language is detected from text. Recognition quality for Kannada and in noisy rooms varies, which is why every number and name is read back and every field is editable.
+* Spoken-language detection is tuned and tested on synthetic speech (neural text-to-speech voices for en-IN, hi-IN and kn-IN, clean and with added noise), not yet on real citizens' voices or real microphones. Indian-accented English is the weakest case for the audio check (it scores partly as Hindi); the transcript checks cover most of it, and the rest ends in "please say it again" rather than in wrong text. Replies shorter than about a second (a name, "yes") are not judged by the audio check. Noisy rooms lead to more "please repeat".
+* Re-transcribing a recording needs Chrome / Edge 135+; elsewhere the citizen repeats once after a switch. A spoken reply ends at the first pause (as before), so a long answer with a pause may be cut short.
+* Recognition quality for Kannada and in noisy rooms varies, which is why every number and name is read back and every field is editable.
 * Tamil and Telugu, saved case history, multi-writer accounts, a database, and offline speech recognition are not built yet.
 * The app prepares documents; it does not give legal advice.
 

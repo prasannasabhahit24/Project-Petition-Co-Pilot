@@ -8,15 +8,29 @@ RUN apt-get update \
  && fc-cache -f \
  && rm -rf /var/lib/apt/lists/*
 
+# Run as an unprivileged user (public hosting). No API key is needed: without OPENAI_API_KEY the app runs locally.
+RUN useradd --create-home --uid 10001 app
+
 WORKDIR /srv
-COPY requirements.txt .
+COPY requirements.txt requirements-voice.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app ./app
-COPY tests ./tests
+# Spoken-language detection for the microphone (local Whisper, no API key; see app/voice.py).
+# --build-arg VOICE_LID=0 builds a smaller image without it: the language then comes from the selector and the
+# transcript only. The model is downloaded at build time so the running container needs no network for it; if
+# that download fails the build still succeeds and the model is fetched on first use.
+ARG VOICE_LID=1
+ARG VOICE_LID_MODEL=base
+ENV VOICE_LID=${VOICE_LID} VOICE_LID_MODEL=${VOICE_LID_MODEL} VOICE_LID_MODEL_DIR=/srv/models
+RUN mkdir -p /srv/models && chown app /srv/models \
+ && if [ "$VOICE_LID" = "1" ]; then \
+      pip install --no-cache-dir -r requirements-voice.txt \
+      && (runuser -u app -- python -c "from faster_whisper import WhisperModel; WhisperModel('${VOICE_LID_MODEL}', device='cpu', compute_type='int8', download_root='/srv/models')" \
+          || echo "voice model not downloaded at build time; it will be fetched on first use"); \
+    fi
 
-# Run as an unprivileged user (public hosting). No API key is needed: without OPENAI_API_KEY the app runs locally.
-RUN useradd --create-home --uid 10001 app && chown -R app /srv
+COPY --chown=app app ./app
+COPY --chown=app tests ./tests
 USER app
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1

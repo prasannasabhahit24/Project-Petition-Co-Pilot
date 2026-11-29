@@ -1,0 +1,6 @@
+# Optional: spoken-language detection for the microphone (local, key-free). See app/voice.py.
+# Without these packages the app still works; the language then comes from the selector and the transcript.
+# CPU only, no PyTorch. The Whisper "base" model (~140 MB) is downloaded once on first use (or at Docker build).
+faster-whisper==1.2.1
+av==19.0.2
+numpy>=2.0

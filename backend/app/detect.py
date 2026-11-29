@@ -67,6 +67,48 @@ def detect_language(text: str) -> tuple[Optional[str], float]:
     return _latin_language(text)
 
 
+# A browser recogniser set to the wrong language writes the speech phonetically in its own script. Measured in
+# Chrome: English into hi-IN -> "माय नेम इस रवि कुमार", into kn-IN -> "ಮೈ ನೇಮ್ ಈಸ್ ರವಿಕುಮಾರ್"; Hindi into kn-IN ->
+# "ಮೇರಾ ನಾಮ್ ರವಿಕುಮಾರ್"; Kannada into hi-IN -> "नानू बेंगलुरु", "नन्ना हेसरू". Strong markers are words of the
+# spoken language that do not occur in the script's own language; weak ones are also real words there (Hindi इस /
+# इन / थे / आई / सन, Kannada ಹೈ as in "ಹೈ ಸ್ಕೂಲ್") and count half.
+_CROSS_SCRIPT = {  # (script / recogniser language, spoken language): (strong, weak)
+    ("hi", "en"): ({"माय", "नेम", "एंड", "ऑफ", "ऑफ़", "हस", "हैज़", "बीन", "फॉर", "लिव", "विलेज", "स्ट्रीट", "नॉट",
+                    "आवर", "योर", "दिस", "दैट", "वाज़", "द", "ईज़", "इज़", "वर्किंग", "मंथ्स", "हियर", "विद", "राइटन",
+                    "माई", "हाउ", "टू"},
+                   {"इस", "इन", "थे", "आई", "सन", "यू"}),
+    ("kn", "en"): ({"ಮೈ", "ನೇಮ್", "ಈಸ್", "ಇಸ್", "ಇನ್", "ಅಂಡ್", "ಆಫ್", "ಲಿವ್", "ವಿಲೇಜ್", "ಸ್ಟ್ರೀಟ್", "ನಾಟ್",
+                    "ಹ್ಯಾಸ್", "ಬೀನ್", "ಫಾರ್", "ಯುವರ್", "ದಿಸ್", "ದಟ್", "ವಾಸ್", "ವರ್ಕಿಂಗ್", "ಹಿಯರ್", "ರಿಟನ್"},
+                   {"ದ", "ಸನ್", "ಯೂ", "ಇಟ್", "ಬಟ್", "ಆಸ್"}),
+    ("kn", "hi"): ({"ಮೇರಾ", "ಮೇರಿ", "ಮೇರೆ", "ನಾಮ್", "ಹೈಂ", "ಹಮಾರೆ", "ಹಮಾರಾ", "ಲಿಖಾ", "ಲೇಕಿನ್", "ಮೇಂ", "ರಹತಾ"},
+                   {"ಹೈ", "ಮೇ", "ಕೀ", "ಕಾ"}),
+    ("hi", "kn"): ({"नन्ना", "नानू", "नानु", "हेसरू", "हेसरु", "नम्मा", "इदे", "इल्ला", "बेकु", "माडि", "ऊरिन",
+                    "अल्लि", "नल्लि", "आदरे", "मत्तु", "वासिसुत्तेने"},
+                   {"ऊरु"}),
+}
+_TOKEN = re.compile(r"[\wऀ-ॿಀ-೿]+")
+
+
+def cross_script_language(text: str, recognizer: str) -> Optional[str]:
+    """The language that was really spoken, if the transcript is another language written phonetically in the
+    recogniser's script (see _CROSS_SCRIPT). None if there is no clear sign of that."""
+    words = _TOKEN.findall(text)
+    if not words:
+        return None
+    for (script_lang, spoken), (strong, weak) in _CROSS_SCRIPT.items():
+        if script_lang != recognizer:
+            continue
+        score = sum(1.0 if w in strong else 0.5 if w in weak else 0.0 for w in words)
+        share = score / len(words)
+        if (score >= 2 and share >= 0.25) or (score >= 1.5 and share >= 0.2) or (score >= 1 and share >= 0.34):
+            return spoken
+    return None
+
+
+def english_word_count(text: str) -> int:
+    return sum(w.lower() in _EN_WORDS for w in _WORD.findall(text))
+
+
 def switch_language(current: str, text: str, focus_type: Optional[str] = None, mode: str = "answer") -> Optional[str]:
     """The language to switch to, or None to stay. Short answers (names, numbers) never switch."""
     lang, conf = detect_language(text)

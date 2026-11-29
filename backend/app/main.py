@@ -1,20 +1,31 @@
+import base64
+import binascii
 import logging
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 
-from . import config, doclang, llm, render, service
+from . import config, doclang, llm, render, service, voice
 from .docs import (DOC_TYPES, FIELDS, LANGS, MESSAGES, NO_WORDS, OFFICES, SPEECH_LANG, YES_WORDS, doc_keys,
                    required_keys)
 from .models import (DetectRequest, DetectResponse, DocumentRequest, ExtractRequest, FieldsResponse, FinalizeRequest,
-                     FinalizeResponse, ReadbackRequest, ReadbackResponse, RefreshRequest)
+                     FinalizeResponse, ReadbackRequest, ReadbackResponse, RefreshRequest, VoiceLanguageRequest,
+                     VoiceLanguageResponse)
 from .samples import SAMPLES
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("petition")
 
-app = FastAPI(title="Petition Co-Pilot API", version="1.0.0")
+
+@asynccontextmanager
+async def lifespan(_app):
+    voice.preload()  # local spoken-language check: load the model in the background (no-op if not installed)
+    yield
+
+
+app = FastAPI(title="Petition Co-Pilot API", version="1.0.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_methods=["GET", "POST"],
                    allow_headers=["Content-Type"], expose_headers=["X-Document-Id", "Content-Disposition"])
 
@@ -44,7 +55,8 @@ def _mode() -> str:
 def health(deep: bool = False):
     out = {"status": "ok", "mode": _mode(), "model": config.OPENAI_MODEL if llm.available() else None,
            # never the key itself: only whether one is configured
-           "openai_key": "set" if config.OPENAI_API_KEY else "not set (local mode, no API key needed)"}
+           "openai_key": "set" if config.OPENAI_API_KEY else "not set (local mode, no API key needed)",
+           "voice_language_check": voice.status()}
     if deep:
         if not llm.available():
             out["llm_check"] = "skipped: OPENAI_API_KEY not set (demo mode)"
@@ -73,6 +85,8 @@ def get_config():
     return {
         "mode": _mode(), "model": config.OPENAI_MODEL if llm.available() else None,
         "langs": LANGS, "speech_lang": SPEECH_LANG, "doc_types": doc_types, "offices": OFFICES,
+        "voice": voice.status(),
+        "questions": {k: f["q"] for k, f in FIELDS.items()},
         "messages": MESSAGES, "yes_words": YES_WORDS, "no_words": NO_WORDS, "samples": samples,
         "rules": {
             "max_followups": config.MAX_FOLLOWUPS, "stt_min_confidence": config.STT_MIN_CONFIDENCE,
@@ -93,6 +107,39 @@ def _llm_guard(fn, *a, **kw):
 def detect_endpoint(req: DetectRequest):
     """Spoken language, document type and requested document language. Deterministic; works in demo mode."""
     return service.detect_story(req.text, req.mode)
+
+
+@app.post("/api/voice/language", response_model=VoiceLanguageResponse)
+def voice_language(req: VoiceLanguageRequest):
+    """Which language was spoken in this recording, and what to do with the browser's transcript.
+
+    Browser speech recognition cannot detect the language (it transcribes in the one it is set to, and other
+    languages come back as confident wrong-language text), so the recording is checked here with a local model.
+    Key-free. The audio is decoded in memory and discarded. Without the local model the answer is based on the
+    transcript alone and `available` is false."""
+    lid = None
+    if req.audio_result is not None:  # re-check of a re-transcription: the audio was already identified
+        keys = ("language", "confidence", "confident", "duration", "reason", "probabilities", "support")
+        lid = {k: req.audio_result.get(k) for k in keys if k in req.audio_result} or None
+    elif req.audio_b64:
+        try:
+            data = base64.b64decode(req.audio_b64, validate=True)
+        except (binascii.Error, ValueError):
+            raise HTTPException(422, detail={"code": "BAD_AUDIO", "message": "audio_b64 is not valid base64"})
+        try:
+            lid = voice.identify(data)
+        except voice.VoiceUnavailable:
+            lid = None
+        except voice.BadAudio as e:
+            log.info("voice language check: unreadable audio (%s)", e)
+            lid = None
+    d = voice.decide(lid, req.recognizer_language, req.transcript, req.stt_confidence, req.preferred_language)
+    lid = lid or {}
+    return VoiceLanguageResponse(
+        available=bool(lid) if (req.audio_b64 or req.audio_result is not None) else voice.status()["available"], action=d["action"],  # type: ignore[arg-type]
+        language=d.get("language") or lid.get("language"), confidence=lid.get("confidence", 0.0),
+        reason=d.get("reason") if d["action"] != "keep" else (lid.get("reason") or d.get("reason")),
+        duration=lid.get("duration"), probabilities=lid.get("probabilities") or {}, audio_result=lid or None)
 
 
 @app.post("/api/extract", response_model=FieldsResponse)

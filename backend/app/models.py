@@ -75,6 +75,28 @@ class DetectResponse(BaseModel):
     mode: Literal["live", "demo"] = "demo"
 
 
+class VoiceLanguageRequest(BaseModel):
+    """One utterance from the microphone: the recording (base64, in memory only) and what the browser heard."""
+    audio_b64: str = Field("", max_length=1_400_000)  # ~1 MB of audio; the browser sends at most ~30 s
+    recognizer_language: Lang  # the language the browser recogniser was set to
+    transcript: str = ""
+    stt_confidence: Optional[float] = None
+    preferred_language: Optional[Lang] = None  # chosen by the writer in the selector (a preference, not a lock)
+    # The audio result of an earlier call for the same recording (checking its re-transcription): no audio needed.
+    audio_result: Optional[dict] = None
+
+
+class VoiceLanguageResponse(BaseModel):
+    available: bool  # is the local audio language check installed and loaded
+    action: Literal["keep", "switch", "unclear"]
+    language: Optional[Lang] = None  # language to switch to (action "switch") / detected language
+    confidence: float = 0.0
+    reason: Optional[str] = None
+    duration: Optional[float] = None
+    probabilities: dict[str, float] = Field(default_factory=dict)
+    audio_result: Optional[dict] = None  # pass back with the re-transcription of the same recording
+
+
 class ReadbackRequest(BaseModel):
     doc_type: str
     language: Lang
