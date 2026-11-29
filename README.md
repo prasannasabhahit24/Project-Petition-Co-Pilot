@@ -40,15 +40,16 @@ uvicorn app.main:app --reload --port 8000
 cd frontend && npm install && npm run dev
 ```
 
-On Windows, `run_backend.bat` and `run_frontend.bat` in the project root start the two dev servers (after the installs above).
+On Windows, double-click `run_backend.bat` and then `run_frontend.bat` in the project root and open http://localhost:5173 in Chrome or Edge. On first run they create `backend\venv` and install the Python and npm packages themselves. **No API key, no credits and no Docker are needed**: without `OPENAI_API_KEY` the app runs in local mode and never contacts OpenAI.
 
-PDF generation needs WeasyPrint's Pango/GTK libraries. These are installed in the Docker image but are usually missing on Windows, so use Docker for PDFs there. Everything else works natively.
+PDF generation needs WeasyPrint's Pango/GTK libraries. These are installed in the Docker image but are usually missing on Windows. Without them, "Generate PDF" still checks every approval gate, then offers **Print / Save as PDF from the browser**, which prints the same A4 document. Everything else works natively.
 
 ### Environment variables
 
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
-| `OPENAI_API_KEY` | No | empty | Enables model extraction from free speech and full translation into the document language. Empty = demo mode. |
+| `OPENAI_API_KEY` | No | empty | Optional. Enables model extraction from free speech and full translation into the document language. Empty = local (demo) mode: no OpenAI request is ever made. |
+| `USE_OPENAI` | No | `1` | `0` forces local mode even if a key is set in the environment. |
 | `OPENAI_MODEL` | No | `gpt-4o-mini` | Model for extraction, classification and wording. |
 | `OPENAI_FALLBACK_MODELS` | No | `gpt-6-luna,gpt-5.4-mini` | Tried in order if `OPENAI_MODEL` is unknown or retired. |
 | `LLM_TIMEOUT_SECONDS` | No | `25` | Per-request timeout. |
@@ -104,7 +105,7 @@ A Hindi document is entirely in Hindi, and the same goes for Kannada and English
 | A value cannot be translated (demo mode) | Left as captured, marked on the review screen, PDF blocked until rewritten or explicitly accepted |
 | Misheard numbers | Native-script digits are converted, phone / age / PIN are validated in code (not by the model), and numbers are read digit by digit |
 | Contradiction (identical names in a *name mismatch* affidavit) | Flagged with an explanation |
-| AI service down or model retired | Model fallback chain. If all fail: extraction shows a clear message and fields can be typed by hand; translation falls back to the built-in translator. Nothing is lost |
+| AI service down, key rejected, no credits, or model retired | Model fallback chain. If all fail: extraction and translation fall back to the built-in local logic, with a notice. Nothing is lost |
 | No microphone / unsupported browser | Banner; typing and sample stories still work |
 | No voice installed for the language | The prompt is shown as text instead (browser voices differ per device) |
 
@@ -174,7 +175,7 @@ docker compose run --rm backend python -m pytest -q     # or: cd backend && pip 
   * name transliteration
   * API mode: prompt wording, retry, number reordering, fallback when the AI is down
 
-Outside Docker on Windows, the 9 PDF-rendering tests fail because WeasyPrint's system libraries are missing; everything else passes.
+Outside Docker on Windows, the 9 PDF-rendering tests are skipped because WeasyPrint's system libraries are missing; everything else passes. The tests never call OpenAI.
 
 ## Known limits (honest list)
 

@@ -21,7 +21,9 @@ class LLMUnavailable(Exception):
 
 
 def available() -> bool:
-    return bool(config.OPENAI_API_KEY)
+    """True only when a key is configured and OpenAI is not switched off. Every call site checks this first,
+    so without a key no OpenAI request is attempted and the local (demo) logic is used."""
+    return bool(config.OPENAI_API_KEY) and config.USE_OPENAI
 
 
 _client = None
@@ -31,7 +33,10 @@ _working_model: Optional[str] = None
 def _get_client():
     global _client
     if _client is None:
-        from openai import OpenAI
+        try:  # the package is only needed when a key is set
+            from openai import OpenAI
+        except ImportError as e:
+            raise LLMUnavailable("OPENAI_API_KEY is set but the 'openai' package is not installed") from e
 
         _client = OpenAI(
             api_key=config.OPENAI_API_KEY,
@@ -55,9 +60,9 @@ def _model_candidates() -> list[str]:
 def _chat_json(system: str, user: str, schema_name: str, schema: dict) -> dict:
     """Structured-output chat call with model fallback. Returns the parsed JSON object."""
     global _working_model
+    client = _get_client()
     import openai
 
-    client = _get_client()
     last_err: Optional[Exception] = None
     for model in _model_candidates():
         try:
@@ -117,8 +122,10 @@ STRICT RULES
 4. Only return fields from the list you are given. Do not touch fields listed as locked.
 5. confidence is 0 to 1: how sure you are that the value is exactly what the citizen meant, given possible recognition errors. Use lower values for names, numbers and ambiguous wording.
 6. source_quote is the exact words from the transcript that support the value (or null).
-7. If the message says the citizen was asked about a specific field, their reply is the answer to that field; it may also contain other fields.
-8. If the message says the citizen is correcting something, return only the corrected fields with their new values.
+7. If the message says the citizen was asked about a specific field, their reply is the answer to that field; it may also contain other fields: return every field the reply states (for example both names and both documents of a name mismatch), each under its own key.
+8. Return only the value itself, never the whole sentence ("In my Aadhaar card it is Ravi K" gives name "Ravi K" and document "Aadhaar card"). Keep the citizen's own words and script; do not translate a Kannada or Hindi answer into English.
+9. If the reply does not clearly give the asked field (it is unclear which name or document is meant, or it answers something else), return null for that field instead of guessing; the citizen will be asked again.
+10. If the message says the citizen is correcting something, return only the corrected fields with their new values.
 Return JSON only."""
 
 

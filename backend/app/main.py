@@ -147,8 +147,9 @@ def finalize(req: FinalizeRequest):
     issues = doclang.language_issues(keys, lang, out, place, office_other)
     if issues and not llm.available():
         notes.setdefault("_", []).append(
-            f"Demo mode: {len(issues)} value(s) could not be translated into {doclang.LANG_NAME[lang]} without an "
-            "API key. They are marked below: rewrite them, or set OPENAI_API_KEY.")
+            f"Local mode: the built-in translator could not put {len(issues)} value(s) into "
+            f"{doclang.LANG_NAME[lang]}. They are marked below: rewrite them in {doclang.LANG_NAME[lang]}, or tick "
+            "\"Keep these values as written\". (An optional OpenAI key adds full translation.)")
     return FinalizeResponse(doc_fields=out, notes=notes, mode=_mode(), place=place,  # type: ignore[arg-type]
                             office_other=office_other, language_issues=issues)
 
@@ -191,7 +192,14 @@ def pdf(req: DocumentRequest):
                                          "message": f"Some values are not in {doclang.LANG_NAME[req.doc_language]}",
                                          "fields": list(issues), "issues": issues})
     html_str, ident = _render(req)
-    data = render.render_pdf(html_str)
+    try:
+        data = render.render_pdf(html_str)
+    except (ImportError, OSError) as e:  # WeasyPrint's Pango/GTK libraries are missing (e.g. Windows without Docker)
+        log.warning("PDF engine unavailable: %s", e)
+        raise HTTPException(503, detail={
+            "code": "PDF_ENGINE_UNAVAILABLE", "doc_id": ident,
+            "message": "The PDF engine is not installed on this computer. The document is approved: print it "
+                       "from the browser instead (choose \"Save as PDF\" as the printer)."})
     return Response(content=data, media_type="application/pdf",
                     headers={"Content-Disposition": f'attachment; filename="{ident}.pdf"', "X-Document-Id": ident,
                              "Access-Control-Expose-Headers": "X-Document-Id, Content-Disposition"})

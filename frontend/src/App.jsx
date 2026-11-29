@@ -59,7 +59,12 @@ export default function App() {
   const [repeatMsg, setRepeatMsg] = useState('')
   const [typeBox, setTypeBox] = useState(null) // { value, resolve }
   const runRef = useRef(0) // cancels running voice loops
-  const interruptRef = useRef(null) // 'type' | 'skip': pressed while a question is being asked / listened to
+  const interruptRef = useRef(null) // 'type' | 'skip' | 'external': pressed while a question is being asked / listened to
+  // The question waiting for an answer right now: { key, choice, resolve }. An answer can arrive from the question
+  // card (voice / type box) or from the main text box and microphone; all of them resolve this same question.
+  const answerRef = useRef(null)
+  const processedRef = useRef('') // the part of the text box already used (story + answers given there)
+  const micConfRef = useRef(null) // lowest speech confidence since the main microphone was switched on
 
   // read-back / review
   const [readback, setReadback] = useState(null)
@@ -150,20 +155,64 @@ export default function App() {
   }
 
   // ------------------------------------------------------------------ extraction + dialogue
-  const callExtract = async (utterance, mode, focus, stt, sampleId) => {
+  /** Backend fields, except any card the writer edited while the request was in flight: that edit is kept. */
+  const mergeFields = (sent, got) => {
+    const now = fieldsRef.current
+    const out = { ...got }
+    for (const k of Object.keys(got)) if (now[k] !== sent[k] && now[k]) out[k] = now[k]
+    return out
+  }
+
+  const callExtract = async (utterance, mode, focus, stt, sampleId, asked) => {
+    const sent = fieldsRef.current
     const res = await getJSON('/extract', {
-      ...base(), utterance, mode, focus_field: focus || null, fields: fieldsRef.current,
+      ...base(), utterance, mode, focus_field: focus || null, fields: sent,
       stt_confidence: stt ?? null, sample_id: sampleId || null,
-      asked_keys: askedRef.current, followups_done: followRef.current,
+      asked_keys: asked || askedRef.current, followups_done: followRef.current,
       auto_language: autoLang,
     })
+    res.fields = mergeFields(sent, res.fields)
     if (res.language_switched) switchLang(res.language, false)
     return res
+  }
+
+  /** Answer the pending question with text that came from outside the question card. False if none is pending. */
+  function answerPending(text, conf) {
+    const a = answerRef.current
+    if (!a || a.choice || !text.trim()) return false
+    interruptRef.current = 'external' // the card stops speaking / listening and waits for this answer
+    speech.cancelSpeech()
+    speech.stopListening()
+    a.resolve({ text: text.trim(), conf: conf ?? null })
+    return true
+  }
+
+  /** Type-box answer for a question that is waiting on the main microphone (null = run cancelled: ignore). */
+  const answerViaCard = (a) => { if (a && answerRef.current) answerRef.current.resolve(a) }
+
+  /** "Fill fields from text": while a question is pending, what was added to the box is the answer to it. */
+  function fillFromText() {
+    const text = storyRef.current
+    const done = processedRef.current
+    if (answerRef.current && !answerRef.current.choice) {
+      const fresh = done && text.startsWith(done) ? text.slice(done.length) : (done ? '' : text)
+      if (fresh.trim()) {
+        processedRef.current = text
+        answerPending(fresh, null)
+        return
+      }
+      if (text.trim() === done.trim()) {
+        setNotice('Add the answer to the text (or type it under the question), then press "Fill fields from text".')
+        return
+      }
+    }
+    processStory(text, storyConf.current) // no question pending, or the story itself was rewritten
   }
 
   async function processStory(text, stt, isSample) {
     if (!text.trim()) return
     cancelRun()
+    processedRef.current = text
     setBusy('Understanding what the citizen said…')
     setNotice('')
     try {
@@ -218,7 +267,20 @@ export default function App() {
     if (p) processStory(p.text, p.stt, p.isSample)
   }
 
+  /** Ask q and wait for the answer, whichever way it comes (question card, text box or main microphone). */
   async function askOne(q, token) {
+    let resolveExternal
+    const external = new Promise((res) => { resolveExternal = res })
+    const pending = { key: q.key, choice: !!q.choice, resolve: (a) => resolveExternal(a) }
+    answerRef.current = pending
+    try {
+      return await Promise.race([askByVoice(q, token, external), external])
+    } finally {
+      if (answerRef.current === pending) answerRef.current = null
+    }
+  }
+
+  async function askByVoice(q, token, external) {
     setHeard('')
     setRepeatMsg('')
     interruptRef.current = null
@@ -249,6 +311,7 @@ export default function App() {
       }
     }
     if (token !== runRef.current) return null
+    if (interruptRef.current === 'external') return external // answered from the text box / main microphone
     if (interruptRef.current === 'skip') return { skip: true }
     setQStatus('typing')
     setRepeatMsg(speech.speechSupported && !interruptRef.current ? msg('repeat') : '')
@@ -258,6 +321,14 @@ export default function App() {
   /** "Type instead" / "Skip" pressed while the question is being asked or listened to. */
   function interrupt(kind) {
     if (typeBox) { if (kind === 'skip') typeBox.resolve({ skip: true }); return }
+    if (interruptRef.current === 'external' && answerRef.current) { // the card is waiting on the main microphone
+      if (contRef.current) contRef.current.stop()
+      setMicOn(false)
+      setInterim('')
+      if (kind === 'skip') answerRef.current.resolve({ skip: true })
+      else { setQStatus('typing'); setTypeBox({ value: '', resolve: answerViaCard }) }
+      return
+    }
     interruptRef.current = kind
     speech.cancelSpeech()
     speech.stopListening()
@@ -266,10 +337,11 @@ export default function App() {
   async function runDialogue(first) {
     const token = ++runRef.current
     let r = first
+    const tries = {} // per field: an unclear answer is asked once more, never a third time
     while (token === runRef.current) {
       const q = r.next_question
       if (!q) break
-      askedRef.current = [...askedRef.current, q.key]
+      tries[q.key] = (tries[q.key] || 0) + 1
       followRef.current += 1
       setFollowups(followRef.current)
       setQuestion(q)
@@ -278,9 +350,15 @@ export default function App() {
       setTypeBox(null)
       setBusy('Updating the fields…')
       try {
-        if (ans && ans.skip) r = await callExtract('skip', 'answer', q.key) // never written into the field
-        else if (ans) r = await callExtract(ans.text, 'answer', q.key, ans.conf)
-        else r = await getJSON('/refresh', { ...base(), fields: fieldsRef.current, asked_keys: askedRef.current, followups_done: followRef.current })
+        // A field counts as "asked" (not asked again) once it was skipped or had its second try. Until then an
+        // answer that did not fill it brings the same question back as a clarification.
+        const done = (ans && ans.skip) || tries[q.key] >= 2
+        const asked = done ? [...askedRef.current, q.key] : askedRef.current
+        if (ans && ans.skip) r = await callExtract('skip', 'answer', q.key, null, null, asked) // never written into the field
+        else if (ans) r = await callExtract(ans.text, 'answer', q.key, ans.conf, null, asked)
+        else r = await getJSON('/refresh', { ...base(), fields: fieldsRef.current, asked_keys: asked, followups_done: followRef.current })
+        const filled = r.fields[q.key] && r.fields[q.key].value && !(r.fields[q.key].issues || []).length
+        askedRef.current = done || filled ? [...new Set([...asked, q.key])] : asked
         setF(r.fields)
       } catch (e) { aiError(e); return } finally { setBusy('') }
     }
@@ -328,13 +406,23 @@ export default function App() {
   // ------------------------------------------------------------------ story microphone
   async function startMic() {
     if (!speech.speechSupported) { setNotice('Voice input needs Chrome or Edge. You can type or paste the citizen\'s words instead.'); return }
-    cancelRun()
     setNotice('')
-    noteVoice(await speech.speak(msg('start_prompt'), sl()))
+    micConfRef.current = null
+    if (answerRef.current && !answerRef.current.choice) {
+      // a question is waiting: keep it, pause the card's own listening; what is said now is its answer
+      interruptRef.current = 'external'
+      speech.cancelSpeech()
+      speech.stopListening()
+      setQStatus('')
+    } else {
+      cancelRun()
+      noteVoice(await speech.speak(msg('start_prompt'), sl()))
+    }
     const c = speech.createContinuous(sl(), {
       onText: (t, conf) => {
         setStory((s) => (s + ' ' + t).trim())
         if (conf != null) storyConf.current = storyConf.current == null ? conf : Math.min(storyConf.current, conf)
+        if (conf != null) micConfRef.current = micConfRef.current == null ? conf : Math.min(micConfRef.current, conf)
       },
       onInterim: setInterim,
       onError: (e) => {
@@ -353,7 +441,23 @@ export default function App() {
     setMicOn(false)
     setInterim('')
     await new Promise((r) => setTimeout(r, 700)) // let the last final result arrive
-    await processStory(storyRef.current, storyConf.current)
+    const text = storyRef.current
+    const done = processedRef.current
+    if (answerRef.current && !answerRef.current.choice) {
+      const fresh = done && text.startsWith(done) ? text.slice(done.length) : (done ? '' : text)
+      if (fresh.trim()) {
+        processedRef.current = text
+        answerPending(fresh, micConfRef.current)
+      } else {
+        // nothing was heard: ask the same question again through the card
+        setTypeBox(null)
+        setRepeatMsg(msg('repeat'))
+        setQStatus('typing')
+        setTypeBox({ value: '', resolve: answerViaCard })
+      }
+      return
+    }
+    await processStory(text, storyConf.current)
   }
 
   async function useSample(doc) {
@@ -500,7 +604,24 @@ export default function App() {
       const blob = await res.blob()
       if (pdf) URL.revokeObjectURL(pdf.url)
       setPdf({ url: URL.createObjectURL(blob), id: res.headers.get('X-Document-Id') || 'document' })
-    } catch (e) { setNotice(e.message) } finally { setBusy('') }
+    } catch (e) {
+      if (e.code === 'PDF_ENGINE_UNAVAILABLE') { // approved, but no PDF engine here: print the same A4 HTML instead
+        setPdf({ url: null, id: (e.detail && e.detail.doc_id) || 'document', browserPrint: true })
+      }
+      setNotice(e.message)
+    } finally { setBusy('') }
+  }
+
+  /** Print the approved document from the browser ("Save as PDF"), for computers without the PDF engine. */
+  async function printFromBrowser() {
+    try {
+      const r = await getJSON('/preview', docPayload(true))
+      const frame = document.createElement('iframe')
+      frame.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0'
+      frame.srcdoc = r.html
+      frame.onload = () => { frame.contentWindow.focus(); frame.contentWindow.print(); setTimeout(() => frame.remove(), 60000) }
+      document.body.appendChild(frame)
+    } catch (e) { setNotice(e.message) }
   }
 
   // ------------------------------------------------------------------ navigation
@@ -521,7 +642,7 @@ export default function App() {
     try { localStorage.removeItem(DRAFT_KEY) } catch { /* ignore */ }
     if (pdf) URL.revokeObjectURL(pdf.url)
     setFields({}); fieldsRef.current = {}
-    setStory(''); storyConf.current = null; setInterim(''); setMicOn(false)
+    setStory(''); processedRef.current = ''; storyConf.current = null; setInterim(''); setMicOn(false)
     askedRef.current = []; followRef.current = 0; setFollowups(0)
     setQuestion(null); setReadback(null); setDocFields({}); setDocNotes({}); setPreview(''); setPdf(null)
     setReviewed(false); setNotice(''); setVoiceNote(''); setDraft(null)
@@ -536,7 +657,7 @@ export default function App() {
     const lang = s.spoken === 'auto' ? guessLang() : s.spoken
     setCur(draft.cur || { lang, docType: s.docType === 'auto' ? null : s.docType, docLang: s.docLang === 'auto' ? lang : s.docLang })
     docLangFollowsRef.current = draft.docLangFollows ?? s.docLang === 'auto'
-    setF(draft.fields); setStory(draft.story || ''); setDraft(null); setStage('capture')
+    setF(draft.fields); setStory(draft.story || ''); processedRef.current = draft.story || ''; setDraft(null); setStage('capture')
   }
 
   // ------------------------------------------------------------------ render
@@ -553,15 +674,15 @@ export default function App() {
       <header className="top">
         <div className="brand"><span className="logo" aria-hidden>🎙</span><div><b>Petition Co-Pilot</b><small>Voice-first drafting for petition writers</small></div></div>
         <Stepper stage={stage} />
-        <span className={`mode ${demo ? 'demo' : 'live'}`} title={demo ? 'No OPENAI_API_KEY set' : 'OpenAI extraction active'}>
-          {demo ? 'Demo mode · sample data' : `Live AI · ${cfg.model}`}
+        <span className={`mode ${demo ? 'demo' : 'live'}`} title={demo ? 'Runs fully on this computer: no API key or internet AI service needed' : 'Optional OpenAI extraction is active'}>
+          {demo ? 'Local mode · no API key needed' : `Live AI · ${cfg.model}`}
         </span>
       </header>
       {busy && <div className="busy" role="status"><span className="spin" />{busy}</div>}
 
       <main>
         {demo && stage !== 'setup' && (
-          <div className="banner info">Demo mode: no <code>OPENAI_API_KEY</code> is set. Language and document type are still detected; free speech is scanned only for simple details, and the rest is asked as questions. Set a key for full extraction and translation.</div>
+          <div className="banner info">Local mode: everything runs on this computer, with no API key. Language and document type are detected, the details the co-pilot recognises are filled in, and the rest is asked as questions. Values it cannot translate into the document language are marked for the writer to rewrite. (An OpenAI key is optional and only adds free-form extraction and translation.)</div>
         )}
         {!speech.speechSupported && <div className="banner warn">Voice input needs Chrome or Edge. You can still type, paste text, or use the sample stories.</div>}
         {voiceNote && <div className="banner warn">{voiceNote}</div>}
@@ -670,7 +791,7 @@ export default function App() {
                         <span aria-hidden>{micOn ? '■' : '🎙'}</span>
                         <span>{micOn ? 'Stop and fill fields' : 'Speak'}</span>
                       </button>
-                      <button className="btn" disabled={!story.trim() || !!busy} onClick={() => processStory(story, storyConf.current)} data-testid="fill">Fill fields from text</button>
+                      <button className="btn" disabled={!story.trim() || !!busy} onClick={fillFromText} data-testid="fill">Fill fields from text</button>
                       {cur.docType
                         ? <button className="btn ghost" onClick={() => useSample()} disabled={!!busy} data-testid="sample">Try a sample story</button>
                         : Object.entries(cfg.doc_types).map(([k, d]) => (
@@ -808,12 +929,15 @@ export default function App() {
                   </label>
                   <div className="row">
                     <button className="btn primary big" disabled={!reviewed || !!busy || (Object.keys(langIssues).length > 0 && !allowMixed)} onClick={generatePdf} data-testid="make-pdf">Generate PDF</button>
-                    {pdf && <>
+                    {pdf && !pdf.browserPrint && <>
                       <a className="btn" href={pdf.url} download={`${pdf.id}.pdf`} data-testid="download">Download PDF</a>
                       <button className="btn" onClick={() => window.open(pdf.url, '_blank')} data-testid="print">Open to print</button>
                     </>}
+                    {pdf && pdf.browserPrint && (
+                      <button className="btn" onClick={printFromBrowser} data-testid="browser-print">Print / Save as PDF from the browser</button>
+                    )}
                   </div>
-                  {pdf && <p className="msg ok">Ready: document ID {pdf.id}. It is printed in the footer of the PDF.</p>}
+                  {pdf && <p className="msg ok">Ready: document ID {pdf.id}. It is printed in the footer of the {pdf.browserPrint ? 'document' : 'PDF'}.</p>}
                 </div>
               )}
             </section>

@@ -1,4 +1,5 @@
 """Core case logic: merge extracted values into fields, validate, pick the next question, build the read-back."""
+import logging
 import re
 from typing import Optional
 
@@ -9,6 +10,8 @@ from .docs import ACKS, FIELDS, HELP_INTRO, MESSAGES, doc_keys, required_keys
 from .models import (ExtractRequest, FieldsResponse, FieldState, Question, ReadbackLine, ReadbackRequest,
                      ReadbackResponse, RefreshRequest)
 from .validate import ascii_digits, cross_validate, validate_field
+
+log = logging.getLogger("petition.service")
 
 # --------------------------------------------------------------------------- demo-mode extraction
 _RELATION_WORDS = [  # longest / most specific first (Kannada "ಮಗಳು" contains "ಮಗ")
@@ -56,6 +59,145 @@ _INTENT_RE = re.compile(
 )
 
 
+# Document names a citizen typically compares (name mismatch). Matched spans are kept exactly as spoken.
+_DOC_EN = (r"(?:aadhaa?r|adhaa?r|pan|passport|ration|voter(?:\s+id)?|election|driving\s+licen[cs]e|"
+           r"(?:school\s+(?:leaving\s+|transfer\s+)?|birth\s+|caste\s+|income\s+)certificate|sslc|marks?\s*card|"
+           r"(?:bank\s+)?pass\s?book)(?:\s+(?:card|certificate))?")
+_DOC_HI = (r"(?:आधार|पैन|पासपोर्ट|राशन|वोटर(?:\s+आईडी)?|मतदाता\s+पहचान\s+पत्र|ड्राइविंग\s+लाइसेंस|"
+           r"(?:स्कूल|जन्म|जाति|आय)\s+प्रमाण\s?पत्र|मार्कशीट|अंकपत्र|(?:बैंक\s+)?पासबुक)(?:\s+(?:कार्ड|प्रमाणपत्र))?")
+_DOC_KN = (r"(?:ಆಧಾರ್|ಪ್ಯಾನ್|ಪಾಸ್‌?ಪೋರ್ಟ್|ರೇಷನ್|ಪಡಿತರ\s+ಚೀಟಿ|ಮತದಾರರ\s+ಗುರುತಿನ\s+ಚೀಟಿ|ಓಟರ್\s+ಐಡಿ|"
+           r"ಡ್ರೈವಿಂಗ್\s+ಲೈಸೆನ್ಸ್|(?:ಶಾಲಾ|ಜನನ|ಜಾತಿ|ಆದಾಯ)\s+ಪ್ರಮಾಣ\s?ಪತ್ರ|ಎಸ್‌?ಎಸ್‌?ಎಲ್‌?ಸಿ|ಅಂಕಪಟ್ಟಿ|"
+           r"(?:ಬ್ಯಾಂಕ್\s+)?ಪಾಸ್‌?ಬುಕ್)(?:\s*ಕಾರ್ಡ(?:್|ಿ))?")
+_DOC_ANY = re.compile(f"{_DOC_EN}|{_DOC_HI}|{_DOC_KN}", re.I)
+_NAME_STOP = r"(?=\s+(?:and|but|in|on|while|whereas)\b|[.,;!?।]|$)"
+# "In my Aadhaar card it is Ravi K", "आधार में मेरा नाम रवि के लिखा है", "ಆಧಾರ್‌ನಲ್ಲಿ ನನ್ನ ಹೆಸರು ರವಿ ಕೆ ಎಂದು ಇದೆ".
+_VARIANT_RES = [
+    re.compile(rf"\b(?:in|on)\s+(?:my\s+|the\s+)?(?P<doc>{_DOC_EN})\s*,?\s*(?:(?:my|the)\s+name\s+)?"
+               rf"(?:it\s+is|it's|is\s+written\s+as|is\s+spelt|is\s+spelled|is|says|reads|shows|as)\s+(?P<name>[^.,;!?।]+?){_NAME_STOP}",
+               re.I),
+    re.compile(rf"(?P<name>(?:[A-Z][\w.]*\s+){{1,5}}?)(?:in|on)\s+(?:my\s+|the\s+)?(?P<doc>{_DOC_EN})\b"),
+    re.compile(rf"(?P<doc>{_DOC_HI})\s*(?:में|मे|पर)\s+(?:मेरा\s+)?नाम\s+(?P<name>[^,।.!?]+?)\s+(?:लिखा\s+(?:हुआ\s+)?)?(?:है|हैं)"),
+    re.compile(rf"(?P<doc>{_DOC_EN})\s*(?:mein|me|par)\s+(?:mera\s+)?naam\s+(?P<name>[^,.!?]+?)\s+(?:likha\s+)?hai\b", re.I),
+    re.compile(rf"(?P<doc>{_DOC_KN})‌?(?:ನಲ್ಲಿ|ದಲ್ಲಿ|ಯಲ್ಲಿ|ಲ್ಲಿ)\s+(?:ನನ್ನ\s+)?ಹೆಸರು\s+(?P<name>[^,।.!?]+?)\s*"
+               r"(?:ಎಂದು\s*)?(?:ಇದೆ|ಬರೆದಿದೆ|ಬರೆಯಲಾಗಿದೆ|ಆಗಿದೆ)"),
+]
+# "I am the son of Ramesh Gowda", "मैं रमेश का बेटा हूँ", "ನಾನು ರಾಮಪ್ಪ ಅವರ ಮಗ".
+_PARENT_RES = [
+    re.compile(r"\b(?P<rel>son|daughter|wife)\s+of\s+(?:mr\.?\s+|shri\s+|sri\s+|late\s+)?"
+                rf"(?P<name>[^.,;!?]+?)(?=\s+(?:and|i|my|aged?)\b|[.,;!?]|$)", re.I),
+    re.compile(r"\bmy\s+(?P<rel>father|husband)(?:'s)?\s+(?:name\s+)?is\s+(?:mr\.?\s+|shri\s+|sri\s+|late\s+)?"
+                r"(?P<name>[^.,;!?]+?)(?=\s+(?:and|i|my)\b|[.,;!?]|$)", re.I),
+    re.compile(r"(?:मैं\s+)?(?:श्री\s+)?(?P<name>[^,।.!?]+?)\s+(?:का|की|के)\s+(?P<rel>बेटा|बेटी|पुत्र|पुत्री|पत्नी)(?=\s|[,।.!?]|$)"),
+    re.compile(r"(?:मेरे\s+)?(?P<rel>पिता|पिताजी|पति)\s+का\s+नाम\s+(?:श्री\s+)?(?P<name>[^,।.!?]+?)\s+है"),
+    re.compile(r"(?:ನಾನು\s+)?(?:ಶ್ರೀ\s+)?(?P<name>[^,।.!?]+?)\s*(?:ಅವರ|ರವರ)?\s+(?P<rel>ಮಗಳು|ಮಗ|ಪತ್ನಿ|ಹೆಂಡತಿ)(?=\s|[,।.!?]|$)"),
+    re.compile(r"(?:ನನ್ನ\s+)?(?P<rel>ತಂದೆಯ|ತಂದೆ|ಗಂಡನ|ಪತಿಯ)\s+ಹೆಸರು\s+(?:ಶ್ರೀ\s+)?(?P<name>[^,।.!?]+?)(?=\s*(?:ಆಗಿದೆ|ಎಂದು|[.,।!?]|$))"),
+]
+_REL_CODE = {"son": "S/o", "daughter": "D/o", "wife": "W/o", "husband": "W/o",
+             "बेटा": "S/o", "पुत्र": "S/o", "बेटी": "D/o", "पुत्री": "D/o", "पत्नी": "W/o", "पति": "W/o",
+             "ಮಗ": "S/o", "ಮಗಳು": "D/o", "ಪತ್ನಿ": "W/o", "ಹೆಂಡತಿ": "W/o", "ಗಂಡನ": "W/o", "ಪತಿಯ": "W/o"}
+# Lead-ins around a bare answer: "It is Ravi K." -> "Ravi K", "रवि के है" -> "रवि के", "ರವಿ ಕೆ ಆಗಿದೆ" -> "ರವಿ ಕೆ".
+_LEAD_IN = re.compile(r"^(?:(?:it\s+is|it's|its|that\s+is|that's|this\s+is|the\s+name\s+is|my\s+name\s+is|"
+                      r"name\s+is|i\s+am|i'm|yes,?)\s+)+", re.I)
+_TRAIL = re.compile(r"\s*(?:है|हैं|ಆಗಿದೆ|ಎಂದು\s+ಇದೆ|ಇದೆ)?\s*[.।!?]*\s*$")
+
+
+# "the name is different" describes the problem; it is not a name
+_NOT_A_NAME = re.compile(r"(?:^|\s)(?:different|wrong|not\s+same|mismatch|alag|galat|अलग|भिन्न|गलत|ग़लत|"
+                         r"ಬೇರೆ|ವಿಭಿನ್ನ|ತಪ್ಪು|ತಪ್ಪಾಗಿ)(?:\s|$|-)", re.I)
+
+
+def _clean_name(v: str) -> str:
+    v = re.sub(r"^(?:and|but|it\s+is|it's)\s+", "", v.strip(" ,"), flags=re.I)
+    v = re.sub(r"(?:ನವರ|ರವರ|ಅವರ)$", "", v)  # "ರಾಮಪ್ಪನವರ" (Ramappa's) -> "ರಾಮಪ್ಪ"
+    v = v.strip(" ,")
+    return "" if _NOT_A_NAME.search(v) else v
+
+
+def name_variants(text: str) -> list[tuple[str, str, int, int]]:
+    """(document, name, start, end) for each "name as written in document" the citizen said, in spoken order."""
+    out: list[tuple[str, str, int, int]] = []
+    for r in _VARIANT_RES:
+        for m in r.finditer(text):
+            name = _clean_name(m.group("name"))
+            overlaps = any(m.start() < e and s < m.end() for _, _, s, e in out)
+            if name and len(name.split()) <= 5 and not overlaps:
+                out.append((m.group("doc").strip(), name, m.start(), m.end()))
+    return sorted(out, key=lambda t: t[2])
+
+
+_VARIANT_SLOTS = [("name_variant_a", "document_a"), ("name_variant_b", "document_b")]
+
+
+def _assign_variants(pairs: list, keys: set, existing: dict[str, Optional[str]],
+                     focus: Optional[str]) -> dict[str, str]:
+    """Map (document, name) pairs onto the first / second document slots of the selected document type.
+
+    Two pairs fill both slots in the order spoken. One pair goes to the slot being asked about, or the slot whose
+    document it names, or the first empty slot. If that contradicts the other slot's document, nothing is filled
+    (the citizen is asked again rather than a value being put in the wrong place)."""
+    slots = [s for s in _VARIANT_SLOTS if s[0] in keys and s[1] in keys]
+    if not slots or not pairs:
+        return {}
+    same = lambda a, b: bool(a and b) and a.casefold().replace(" card", "") == b.casefold().replace(" card", "")
+    if len(pairs) >= 2:
+        chosen = list(zip(slots, pairs))
+    else:
+        doc, name = pairs[0][0], pairs[0][1]
+        by_doc = [s for s in slots if same(existing.get(s[1]), doc)]
+        by_focus = [s for s in slots if focus in s]
+        if by_focus and by_doc and by_doc[0] != by_focus[0]:
+            return {}  # "first document" asked, but they named the second one: ambiguous
+        pick = (by_focus or by_doc or [s for s in slots if not existing.get(s[0])] or [None])[0]
+        if pick is None:
+            return {}
+        chosen = [(pick, pairs[0])]
+    out = {}
+    for (name_key, doc_key), (doc, name, *_) in chosen:
+        out[name_key], out[doc_key] = name, doc
+    return out
+
+
+def parent_relation(text: str) -> tuple[Optional[str], Optional[str]]:
+    """(father / husband name, relation code) from a sentence; either may be None."""
+    for r in _PARENT_RES:
+        m = r.search(text)
+        if m:
+            name = _clean_name(m.group("name"))
+            rel = _REL_CODE.get(m.group("rel").lower())
+            return (name if name and len(name.split()) <= 5 else None), rel
+    return None, None
+
+
+def _structured_details(doc_type: str, text: str, existing: dict[str, Optional[str]],
+                        focus: Optional[str]) -> tuple[dict[str, str], str]:
+    """Name variants and father / relation found in text. Returns (values, text with those parts removed)."""
+    keys = set(doc_keys(doc_type))
+    found: dict[str, str] = {}
+    pairs = name_variants(text)
+    found.update(_assign_variants(pairs, keys, existing, focus))
+    for *_, s, e in reversed(pairs):  # so "my name is X in Aadhaar" is not also read as the full name
+        text = text[:s] + " . " + text[e:]
+    if "father_or_spouse_name" in keys or "relation" in keys:
+        for sent in _SENT.split(text):
+            parent, rel = parent_relation(sent)
+            if parent and "father_or_spouse_name" in keys:
+                found.setdefault("father_or_spouse_name", parent)
+            if rel and "relation" in keys:
+                found.setdefault("relation", rel)
+    return found, text
+
+
+def parent_relation(text: str) -> tuple[Optional[str], Optional[str]]:
+    """(father / husband name, relation code) from a sentence; either may be None."""
+    for r in _PARENT_RES:
+        m = r.search(text)
+        if m:
+            name = _clean_name(m.group("name"))
+            rel = _REL_CODE.get(m.group("rel").lower())
+            return (name if name and len(name.split()) <= 5 else None), rel
+    return None, None
+
+
 def _first(res: list, text: str) -> Optional[str]:
     for r in res:
         m = r.search(text)
@@ -64,11 +206,12 @@ def _first(res: list, text: str) -> Optional[str]:
     return None
 
 
-def demo_story_fields(doc_type: str, text: str) -> list[dict]:
+def demo_story_fields(doc_type: str, text: str, existing: Optional[dict[str, Optional[str]]] = None,
+                      focus: Optional[str] = None) -> list[dict]:
     """Free speech without an API key: pick out only what simple patterns can find with confidence."""
     keys = set(doc_keys(doc_type))
-    t = ascii_digits(text)
-    found: dict[str, str] = {}
+    found, rest = _structured_details(doc_type, text, existing or {}, focus)
+    t = ascii_digits(rest)
     if (v := _first(_NAME_RES, t)) and len(v.split()) <= 5:
         found["full_name"] = v
     if "age" in keys and (v := _first(_AGE_RES, t)):
@@ -92,26 +235,79 @@ def demo_story_fields(doc_type: str, text: str) -> list[dict]:
             for k, v in found.items() if k in keys]
 
 
+def _relation_code(text: str) -> Optional[str]:
+    low = text.lower()
+    words = set(re.findall(r"\w+", low))
+    for code, options in _RELATION_WORDS:
+        # whole words for English ("person" is not "son"); Indic words also inside a phrase ("ಮಗಳು")
+        if any((w in words) if w.isascii() else (w in low) for w in options):
+            return code
+    return None
+
+
+def _bare(text: str) -> str:
+    """A short answer without its lead-in: "It is Ravi K." -> "Ravi K"."""
+    return _TRAIL.sub("", _LEAD_IN.sub("", text.strip())).strip(" ,")
+
+
+def _demo_answer(doc_type: str, focus: str, text: str, existing: dict[str, Optional[str]]) -> list[dict]:
+    """The citizen answered the question about `focus`. The reply may also carry other details: they are filled
+    too (but never over a value that is already there; extract() enforces that). If the reply does not clearly
+    give the asked value, the asked field is left empty so the question is asked again instead of guessed."""
+    ftype = FIELDS[focus]["type"]
+    extra = {f["key"]: f["value"] for f in demo_story_fields(doc_type, text, existing, focus)
+             if f["key"] not in ("subject", "request_details") or f["key"] == focus}
+    value: Optional[str] = extra.pop(focus, None)
+    if not value:
+        if ftype == "choice":
+            value = _relation_code(text) if focus == "relation" else None
+        elif ftype == "name":
+            bare = _bare(text)
+            value = bare if bare and len(bare.split()) <= 5 else None  # a long sentence is not a name: ask again
+        elif focus in ("document_a", "document_b"):
+            m = _DOC_ANY.search(text)
+            value = m.group(0).strip() if m else _bare(text)
+        elif ftype in ("text", "number", "phone"):
+            value = _bare(text) or text
+        else:  # address, longtext: as said
+            value = text
+    out = [{"key": focus, "value": value, "confidence": 0.9, "source_quote": text}] if value else []
+    out += [{"key": k, "value": v, "confidence": 0.7, "source_quote": v if v in text else None}
+            for k, v in extra.items() if not existing.get(k)]
+    return out
+
+
+def _demo_correction(doc_type: str, text: str, existing: dict[str, Optional[str]]) -> list[dict]:
+    """Read-back correction without a known field: "change the address to X", "पता X कर दीजिए",
+    "ವಿಳಾಸವನ್ನು X ಎಂದು ಬದಲಾಯಿಸಿ". The field is found by its label in any of the three languages."""
+    labels = sorted(((lbl, k) for k in doc_keys(doc_type) for lbl in FIELDS[k]["label"].values()),
+                    key=lambda t: -len(t[0]))
+    for lbl, k in labels:
+        core = re.escape(lbl.split(" (")[0])
+        for pat in (rf"\bchange\s+(?:the\s+|my\s+)?{core}\s+(?:to|as)\s+(?P<v>.+)",
+                    rf"\b{core}\s+(?:should\s+be|is)\s+(?P<v>.+)",
+                    rf"{core}\s+(?:को\s+)?(?P<v>.+?)\s+(?:कर\s+दीजिए|कर\s+दें|करें|कीजिए|है)",
+                    rf"{core}(?:ವನ್ನು|ನ್ನು)?\s+(?P<v>.+?)\s+(?:ಎಂದು\s+)?(?:ಬದಲಾಯಿಸಿ|ಮಾಡಿ|ಆಗಿದೆ)"):
+            m = re.search(pat, text, re.I)
+            if m and (v := m.group("v").strip(" .।")):
+                return _demo_answer(doc_type, k, v, {**existing, k: None})
+    return [{**f, "confidence": 0.7} for f in demo_story_fields(doc_type, text, existing)]
+
+
 def _demo_extract(req: ExtractRequest) -> tuple[list[dict], Optional[str]]:
     """No API key: canned fields for the built-in samples; typed/spoken answers go straight into the asked field."""
     if req.mode == "story" and req.sample_id:
         return samples.canned_extraction(req.sample_id), None
+    existing = {k: s.value for k, s in req.fields.items()}
     if req.mode in ("answer", "correction") and req.focus_field in FIELDS:
-        text = req.utterance.strip()
-        value = text
-        if req.focus_field == "relation":
-            low = text.lower()
-            value = next((code for code, words in _RELATION_WORDS if any(w in low for w in words)), "")
-        elif req.focus_field in ("full_name", "address", "age", "phone", "residing_since"):
-            # a full sentence ("I live at X", "मेरा नाम X है"): keep just X; a bare answer is used as said
-            hit = next((f["value"] for f in demo_story_fields(req.doc_type, text) if f["key"] == req.focus_field), None)
-            value = hit or text
-        return ([{"key": req.focus_field, "value": value, "confidence": 0.9, "source_quote": text}] if value else []), None
+        return _demo_answer(req.doc_type, req.focus_field, req.utterance.strip(), existing), None
+    if req.mode == "correction":
+        return _demo_correction(req.doc_type, req.utterance.strip(), existing), None
     if req.mode == "story":
         return demo_story_fields(req.doc_type, req.utterance), (
-            "Demo mode: no OPENAI_API_KEY is set, so free speech is only scanned for simple details (name, age, "
-            "phone, address, the problem in the citizen's own words). The rest is asked as questions. "
-            "Add an API key for full extraction.")
+            "Local mode: free speech is scanned on this computer for the details it can recognise (name, age, "
+            "phone, address, names on documents, father / husband, the problem in the citizen's own words). "
+            "Anything else is asked as a question.")
     return [], None
 
 
@@ -193,11 +389,17 @@ def extract(req: ExtractRequest) -> FieldsResponse:
     if skipped:  # "skip" / "not applicable": never write the word itself into the field
         found = []
     elif llm.available():
-        found = llm.extract(
-            req.doc_type, lang, req.utterance, req.mode, req.focus_field,
-            existing={k: s.value for k, s in fields.items()},
-            locked=[k for k, s in fields.items() if s.locked],
-        )
+        try:
+            found = llm.extract(
+                req.doc_type, lang, req.utterance, req.mode, req.focus_field,
+                existing={k: s.value for k, s in fields.items()},
+                locked=[k for k, s in fields.items() if s.locked],
+            )
+        except llm.LLMUnavailable as e:  # key rejected, no credits, offline: carry on with the local logic
+            log.warning("extraction fell back to local mode: %s", e)
+            found, _ = _demo_extract(req)
+            notice = ("The AI service is not reachable right now, so the built-in local extraction was used. "
+                      "Nothing is lost; check the fields on the right.")
     else:
         found, notice = _demo_extract(req)
 
@@ -224,10 +426,20 @@ def extract(req: ExtractRequest) -> FieldsResponse:
         updated.append(k)
 
     revalidate(req.doc_type, fields)
+    # The asked field is still empty (or invalid) after a real answer, and the client has not given up on it
+    # (it is not in asked_keys): the same question comes next, introduced as a clarification.
+    focus_open = (req.mode == "answer" and not skipped and req.focus_field in fields
+                  and req.focus_field in missing_required(req.doc_type, fields)
+                  and req.focus_field not in req.asked_keys)
+    if focus_open:  # only say "let me ask again" if that really is the next question
+        nq, _ = next_question(req.doc_type, lang, fields, req.asked_keys, req.followups_done)
+        focus_open = bool(nq and nq.key == req.focus_field)
     if req.mode == "story":
         ack = help_intro(req.doc_type, lang, req.utterance)
     elif skipped:
         ack = MESSAGES["skipped"][lang]
+    elif focus_open:
+        ack = MESSAGES["clarify"][lang]
     elif req.mode == "answer" and updated:
         ack = ACKS[lang][req.followups_done % len(ACKS[lang])]
     else:

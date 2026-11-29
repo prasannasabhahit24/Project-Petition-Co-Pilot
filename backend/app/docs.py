@@ -275,6 +275,12 @@ MESSAGES = {
         kn="ಇದು ಅನ್ವಯಿಸದಿದ್ದರೆ “ಬಿಡಿ” ಎಂದು ಹೇಳಿ.",
     ),
     "skipped": dict(en="Okay, let us skip that.", hi="ठीक है, इसे छोड़ देते हैं।", kn="ಸರಿ, ಇದನ್ನು ಬಿಡೋಣ."),
+    # the answer did not clearly give the asked detail: the same question is asked again, never guessed
+    "clarify": dict(
+        en="Sorry, I did not understand that clearly. Let me ask again.",
+        hi="माफ़ कीजिए, मैं ठीक से समझ नहीं पाया। मैं फिर से पूछता हूँ।",
+        kn="ಕ್ಷಮಿಸಿ, ನನಗೆ ಸರಿಯಾಗಿ ಅರ್ಥವಾಗಲಿಲ್ಲ. ಮತ್ತೊಮ್ಮೆ ಕೇಳುತ್ತೇನೆ.",
+    ),
     "start_prompt": dict(
         en="Please tell me, in your own words, what you need.",
         hi="कृपया अपनी भाषा में बताइए कि आपको क्या चाहिए।",

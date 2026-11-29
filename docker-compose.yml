@@ -1,10 +1,11 @@
 # Petition Co-Pilot: `docker compose up --build` then open http://localhost:3000
-# Works with no configuration (demo mode). Put OPENAI_API_KEY in .env for full AI extraction.
+# Works with no configuration and no API key (local mode). OPENAI_API_KEY in .env is optional (live AI extraction).
 services:
   backend:
     build: ./backend
     environment:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      USE_OPENAI: ${USE_OPENAI:-1}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
       OPENAI_FALLBACK_MODELS: ${OPENAI_FALLBACK_MODELS:-gpt-6-luna,gpt-5.4-mini}
       LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-25}

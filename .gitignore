@@ -18,3 +18,15 @@ venv/
 .venv/
 .vscode/
 
+# logs, caches, temp and OS files
+*.log
+*.tmp
+*.swp
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.vite/
+.DS_Store
+Thumbs.db

@@ -95,7 +95,7 @@ def test_template_wording_has_no_foreign_words():
 def test_untranslatable_value_is_flagged_not_hidden():
     fin = finalize("govt_application", "hi", {"full_name": "महेश गौड़ा", "request_details": "Our water pipe is broken."})
     assert "request_details" in fin["language_issues"]
-    assert fin["notes"]["_"] and "Demo mode" in fin["notes"]["_"][0]
+    assert fin["notes"]["_"] and "Local mode" in fin["notes"]["_"][0]
     assert fin["doc_fields"]["request_details"] == "Our water pipe is broken."  # unchanged, never invented
 
 

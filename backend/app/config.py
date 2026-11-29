@@ -10,6 +10,9 @@ def _bool(name: str, default: bool) -> bool:
 
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+# OpenAI is optional. With no key (the default) everything runs locally and no request is ever made.
+# USE_OPENAI=0 forces local mode even when a key happens to be set in the environment.
+USE_OPENAI = _bool("USE_OPENAI", True)
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "").strip() or "gpt-4o-mini"
 # Tried in order if OPENAI_MODEL is unknown / retired for this account.
 OPENAI_FALLBACK_MODELS = [

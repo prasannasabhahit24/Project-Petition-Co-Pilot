@@ -201,3 +201,110 @@ def test_demo_answer_sentence_keeps_only_the_value():
         res = post("/api/extract", doc_type="govt_application", language=lang, utterance=said, mode="answer",
                    focus_field=key, asked_keys=[key], followups_done=1)
         assert res["fields"][key]["value"] == want, said
+
+
+# ---------------------------------------------------------------- answers mapped to the right field (name mismatch)
+NM_STORY = {
+    "en": "My name is Ravi Kumar. My name is different in Aadhaar and PAN card. I need an affidavit.",
+    "hi": "मेरा नाम रवि कुमार है। मेरे आधार और पैन कार्ड में नाम अलग है।",
+    "kn": "ನನ್ನ ಹೆಸರು ರವಿ ಕುಮಾರ್. ನನ್ನ ಆಧಾರ್ ಮತ್ತು ಪ್ಯಾನ್ ಕಾರ್ಡ್‌ನಲ್ಲಿ ಹೆಸರು ಬೇರೆ ಇದೆ.",
+}
+NM_ANSWERS = {  # (asked field, what the citizen said, fields it must fill with these values)
+    "en": [("name_variant_a", "It is Ravi K.", {"name_variant_a": "Ravi K"}),
+           ("document_a", "Aadhaar card", {"document_a": "Aadhaar card"}),
+           ("name_variant_b", "In my PAN card it is Ravi Kumar", {"name_variant_b": "Ravi Kumar", "document_b": "PAN card"}),
+           ("father_or_spouse_name", "I am the son of Ramesh Gowda", {"father_or_spouse_name": "Ramesh Gowda", "relation": "S/o"}),
+           ("age", "34", {"age": "34"})],
+    "hi": [("name_variant_a", "आधार कार्ड में मेरा नाम रवि के लिखा है", {"name_variant_a": "रवि के", "document_a": "आधार कार्ड"}),
+           ("name_variant_b", "पैन कार्ड में मेरा नाम रवि कुमार है", {"name_variant_b": "रवि कुमार", "document_b": "पैन कार्ड"}),
+           ("father_or_spouse_name", "मैं रमेश गौड़ा का बेटा हूँ", {"father_or_spouse_name": "रमेश गौड़ा", "relation": "S/o"}),
+           ("age", "३४", {"age": "34"})],
+    "kn": [("name_variant_a", "ರವಿ ಕೆ", {"name_variant_a": "ರವಿ ಕೆ"}),
+           ("document_a", "ಆಧಾರ್ ಕಾರ್ಡ್", {"document_a": "ಆಧಾರ್ ಕಾರ್ಡ್"}),
+           ("name_variant_b", "ಪ್ಯಾನ್ ಕಾರ್ಡ್‌ನಲ್ಲಿ ನನ್ನ ಹೆಸರು ರವಿ ಕುಮಾರ್ ಎಂದು ಇದೆ", {"name_variant_b": "ರವಿ ಕುಮಾರ್", "document_b": "ಪ್ಯಾನ್ ಕಾರ್ಡ್"}),
+           ("father_or_spouse_name", "ನಾನು ರಾಮಪ್ಪ ಅವರ ಮಗ", {"father_or_spouse_name": "ರಾಮಪ್ಪ", "relation": "S/o"}),
+           ("age", "೩೪", {"age": "34"})],
+}
+
+
+@pytest.mark.parametrize("lang", ["en", "hi", "kn"])
+def test_each_answer_fills_its_field_and_the_next_question_follows(lang):
+    res = post("/api/extract", doc_type="name_mismatch", language=lang, utterance=NM_STORY[lang], mode="story",
+               auto_language=True)
+    assert {k for k, v in res["fields"].items() if v["value"]} == {"full_name"}  # "the name is different" is no name
+    asked = []
+    for n, (key, said, want) in enumerate(NM_ANSWERS[lang], 1):
+        assert res["next_question"]["key"] == key
+        before = len(res["missing_required"])
+        res = post("/api/extract", doc_type="name_mismatch", language=res["language"], utterance=said, mode="answer",
+                   focus_field=key, fields=res["fields"], asked_keys=asked, followups_done=n, auto_language=True)
+        asked.append(key)
+        got = {k: res["fields"][k]["value"] for k in want}
+        assert got == want, said  # the citizen's words, in their own script, under the right key
+        assert all(res["fields"][k]["status"] == "UNCONFIRMED" for k in want)
+        assert len(res["missing_required"]) == before - len(want)  # the "required filled" counter moves
+        assert res["language"] == lang
+    assert res["fields"]["full_name"]["value"] == {"en": "Ravi Kumar", "hi": "रवि कुमार", "kn": "ರವಿ ಕುಮಾರ್"}[lang]
+    assert res["next_question"]["key"] == "address"
+
+
+def test_both_name_variants_in_one_answer_fill_all_four_fields():
+    res = post("/api/extract", doc_type="name_mismatch", language="en", mode="answer", focus_field="name_variant_a",
+               utterance="In my Aadhaar card it is Ravi K and in PAN card it is Ravi Kumar")
+    vals = {k: v["value"] for k, v in res["fields"].items() if v["value"]}
+    assert vals == {"name_variant_a": "Ravi K", "document_a": "Aadhaar card",
+                    "name_variant_b": "Ravi Kumar", "document_b": "PAN card"}
+    assert res["next_question"]["key"] == "full_name"  # nothing asked again that was already given
+
+
+def test_unclear_answer_is_asked_again_not_guessed():
+    for lang, said in [("en", "something about my house and the office and everything else here"),
+                       ("hi", "पता नहीं मुझे इसके बारे में ठीक से याद नहीं है अभी")]:
+        res = post("/api/extract", doc_type="name_mismatch", language=lang, mode="answer", utterance=said,
+                   focus_field="name_variant_a", asked_keys=[], followups_done=1)
+        assert res["fields"]["name_variant_a"]["value"] is None
+        assert res["next_question"]["key"] == "full_name"  # fixed order: full name comes before it
+        assert res["next_question"]["ack"] != MESSAGES_CLARIFY[lang]  # so no "let me ask again" before another question
+        res = post("/api/extract", doc_type="name_mismatch", language=lang, mode="answer", utterance=said,
+                   focus_field="full_name", asked_keys=[], followups_done=1)
+        assert res["fields"]["full_name"]["value"] is None
+        assert res["next_question"]["key"] == "full_name"
+        assert res["next_question"]["ack"] == MESSAGES_CLARIFY[lang]
+        # second unclear answer: the client gives up on the field (asked_keys) and the dialogue moves on
+        res = post("/api/extract", doc_type="name_mismatch", language=lang, mode="answer", utterance=said,
+                   focus_field="full_name", asked_keys=["full_name"], followups_done=2)
+        assert res["next_question"]["key"] == "name_variant_a"
+        assert res["next_question"]["ack"] != MESSAGES_CLARIFY[lang]
+
+
+def test_filled_field_is_not_overwritten_by_a_later_answer_but_a_correction_wins():
+    fields = {"name_variant_a": {"value": "Ravi K", "status": "UNCONFIRMED"},
+              "document_a": {"value": "Aadhaar card", "status": "UNCONFIRMED"}}
+    res = post("/api/extract", doc_type="name_mismatch", language="en", mode="answer", focus_field="name_variant_b",
+               utterance="In my PAN card it is Ravi Kumar", fields=fields, asked_keys=["name_variant_a"])
+    assert res["fields"]["name_variant_a"]["value"] == "Ravi K"  # untouched
+    assert res["fields"]["name_variant_b"]["value"] == "Ravi Kumar"
+    res = post("/api/extract", doc_type="name_mismatch", language="en", mode="correction",
+               utterance="Change the age to 35", fields={**res["fields"], "age": {"value": "34", "status": "UNCONFIRMED"}})
+    assert res["fields"]["age"]["value"] == "35" and res["updated_keys"] == ["age"]
+    assert res["fields"]["name_variant_a"]["value"] == "Ravi K"
+
+
+def test_answers_map_fields_for_other_documents_too():
+    res = post("/api/extract", doc_type="address_declaration", language="en", mode="answer",
+               focus_field="father_or_spouse_name", utterance="I am the wife of Suresh Rao and I am 29 years old")
+    vals = {k: v["value"] for k, v in res["fields"].items() if v["value"]}
+    assert vals == {"father_or_spouse_name": "Suresh Rao", "relation": "W/o", "age": "29"}
+    res = post("/api/extract", doc_type="govt_application", language="kn", mode="answer", focus_field="phone",
+               utterance="೯೮೭೬೫೪೩೨೧೦")
+    assert res["fields"]["phone"]["value"] == "9876543210"
+    # "person" contains "son" but is no relation
+    res = post("/api/extract", doc_type="address_declaration", language="en", mode="answer", focus_field="relation",
+               utterance="I am the same person")
+    assert res["fields"]["relation"]["value"] is None and res["next_question"]["key"] == "full_name"
+
+
+MESSAGES_CLARIFY = {
+    "en": "Sorry, I did not understand that clearly. Let me ask again.",
+    "hi": "माफ़ कीजिए, मैं ठीक से समझ नहीं पाया। मैं फिर से पूछता हूँ।",
+}

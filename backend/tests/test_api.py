@@ -80,7 +80,7 @@ def test_already_asked_field_is_not_asked_again():
 
 def test_free_speech_in_demo_mode_gives_honest_notice():
     res = extract(utterance="some free speech")
-    assert res["notice"] and "OPENAI_API_KEY" in res["notice"]
+    assert res["notice"] and "Local mode" in res["notice"] and "asked as a question" in res["notice"]
     assert res["updated_keys"] == []
 
 
@@ -182,6 +182,15 @@ def test_pdf_refused_when_fields_missing_or_unconfirmed():
     assert r.status_code == 409 and r.json()["detail"]["code"] == "UNCONFIRMED_FIELDS"
 
 
+def _pdf_engine_missing() -> bool:
+    try:
+        import weasyprint  # noqa: F401  (needs Pango/GTK system libraries: present in Docker, often not on Windows)
+        return False
+    except (ImportError, OSError):
+        return True
+
+
+@pytest.mark.skipif(_pdf_engine_missing(), reason="WeasyPrint system libraries not installed (use Docker for PDFs)")
 @pytest.mark.parametrize("doc", list(DOC_TYPES))
 @pytest.mark.parametrize("lang", ["en", "hi", "kn"])
 def test_pdf_renders_for_every_document_and_language(doc, lang):
@@ -189,6 +198,19 @@ def test_pdf_renders_for_every_document_and_language(doc, lang):
     assert r.status_code == 200, r.text
     assert r.content[:5] == b"%PDF-" and len(r.content) > 3000
     assert r.headers["x-document-id"].startswith("PC-")
+
+
+def test_pdf_without_engine_is_a_clear_503_not_a_crash(monkeypatch):
+    from app import render
+
+    def missing(_html):
+        raise OSError("cannot load library 'libgobject-2.0-0'")
+    monkeypatch.setattr(render, "render_pdf", missing)
+    r = client.post("/api/pdf", json=doc_payload("name_mismatch", "kn"))
+    assert r.status_code == 503 and r.json()["detail"]["code"] == "PDF_ENGINE_UNAVAILABLE"
+    assert r.json()["detail"]["doc_id"].startswith("PC-")
+    bad = {**doc_payload("name_mismatch", "kn"), "writer_approved": False}
+    assert client.post("/api/pdf", json=bad).status_code == 409  # the approval gate still comes first
 
 
 def test_preview_escapes_html_and_is_deterministic():
@@ -265,11 +287,39 @@ def test_finalize_falls_back_when_ai_down(monkeypatch):
     assert r.status_code == 200 and r.json()["doc_fields"]["full_name"] == "Mahesh" and r.json()["notes"]["_"]
 
 
-def test_extract_returns_503_when_ai_down(monkeypatch):
+def test_extract_falls_back_to_local_when_ai_down(monkeypatch):
+    """A key that is rejected / out of credits / offline must not block the citizen: local extraction takes over."""
     monkeypatch.setattr(config, "OPENAI_API_KEY", "sk-test")
     monkeypatch.setattr(llm, "_chat_json", lambda *a, **k: (_ for _ in ()).throw(llm.LLMUnavailable("down")))
-    r = client.post("/api/extract", json=dict(doc_type="name_mismatch", language="en", utterance="hello"))
-    assert r.status_code == 503 and r.json()["detail"]["code"] == "LLM_UNAVAILABLE"
+    r = client.post("/api/extract", json=dict(doc_type="name_mismatch", language="en", utterance="My name is Ravi Kumar"))
+    assert r.status_code == 200
+    assert r.json()["fields"]["full_name"]["value"] == "Ravi Kumar" and "not reachable" in r.json()["notice"]
+    r = client.post("/api/extract", json=dict(doc_type="name_mismatch", language="en", utterance="Ravi K", mode="answer",
+                                              focus_field="name_variant_a"))
+    assert r.status_code == 200 and r.json()["fields"]["name_variant_a"]["value"] == "Ravi K"
+
+
+def test_no_key_means_no_openai_request(monkeypatch):
+    """Without a key (or with USE_OPENAI=0) the OpenAI client is never created, on any endpoint."""
+    def boom(*a, **k):
+        raise AssertionError("OpenAI must not be called without a key")
+    monkeypatch.setattr(llm, "_get_client", boom)
+    monkeypatch.setattr(llm, "_chat_json", boom)
+    for key, use in (("", True), ("sk-test", False)):
+        monkeypatch.setattr(config, "OPENAI_API_KEY", key)
+        monkeypatch.setattr(config, "USE_OPENAI", use)
+        assert client.get("/api/health?deep=true").json()["mode"] == "demo"
+        assert client.get("/api/config").json()["mode"] == "demo"
+        assert client.post("/api/detect", json=dict(text="hello there")).status_code == 200
+        r = client.post("/api/extract", json=dict(doc_type="name_mismatch", language="kn", mode="story",
+                                                  utterance="ನನ್ನ ಹೆಸರು ರವಿ ಕುಮಾರ್."))
+        assert r.status_code == 200 and r.json()["fields"]["full_name"]["value"] == "ರವಿ ಕುಮಾರ್"
+        fields = {"full_name": dict(value="Ravi Kumar", status="CONFIRMED")}
+        assert client.post("/api/readback", json=dict(doc_type="name_mismatch", language="hi",
+                                                      fields=fields)).status_code == 200
+        r = client.post("/api/finalize", json=dict(doc_type="name_mismatch", spoken_language="en", doc_language="en",
+                                                   fields=fields))
+        assert r.status_code == 200 and r.json()["mode"] == "demo"
 
 
 def test_model_fallback_when_default_is_retired(monkeypatch):
