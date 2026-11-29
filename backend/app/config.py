@@ -31,6 +31,10 @@ STT_LOW_CONFIDENCE = float(os.getenv("STT_LOW_CONFIDENCE", "0.75"))
 
 PDF_FOOTER_NOTE = _bool("PDF_FOOTER_NOTE", True)
 
+# Saved petitions (history): a local SQLite file. Empty = saving off. Holds personal details: keep it on this machine.
+_DEFAULT_DB = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "petitions.db")
+PETITION_DB = os.getenv("PETITION_DB", _DEFAULT_DB).strip()
+
 # Spoken-language identification for the microphone (local Whisper via faster-whisper; no key, no paid service).
 # Browsers cannot tell which language is spoken, so each utterance is also checked here. 0 = off (the language
 # then comes from the selector and the transcribed text only). Optional dependency: requirements-voice.txt.

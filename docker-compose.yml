@@ -27,6 +27,10 @@ services:
       VOICE_LID_THRESHOLDS: ${VOICE_LID_THRESHOLDS:-en=0.75,hi=0.9,kn=0.85}
       VOICE_LID_MIN_SECONDS: ${VOICE_LID_MIN_SECONDS:-1.0}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://localhost:3000}
+      PETITION_DB: ${PETITION_DB-/srv/data/petitions.db}  # set empty (PETITION_DB=) to switch saving off
+    volumes:
+      # saved petitions (personal data) persist here across restarts and rebuilds. `docker compose down -v` deletes them.
+      - petitions:/srv/data
     # no "ports:": the backend is reachable only through the frontend's /api proxy
     healthcheck:
       test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')" ]
@@ -48,3 +52,6 @@ services:
       timeout: 3s
       retries: 6
     restart: unless-stopped
+
+volumes:
+  petitions:

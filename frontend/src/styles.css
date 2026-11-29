@@ -119,3 +119,13 @@ textarea { resize: vertical; }
 .consent-line + .consent-line { margin-top: 6px; }
 .langconfirm { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .inline-check { display: flex; gap: 8px; align-items: center; margin-top: 8px; font-weight: 600; cursor: pointer; }
+
+/* saved petitions (history) */
+.hist { list-style: none; margin: 0; padding: 0; }
+.hist li { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 0; border-top: 1px solid var(--line); }
+.hist li:first-child { border-top: 0; }
+.hist .hname { font-weight: 700; min-width: 140px; }
+.hist .hint { flex: 1; min-width: 180px; }
+.pill.st-draft { background: var(--amber-l); color: var(--amber); }
+.pill.st-confirmed { background: var(--teal-l); color: var(--teal); }
+.pill.st-approved { background: var(--green-l); color: var(--green); }

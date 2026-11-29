@@ -7,12 +7,12 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 
-from . import config, doclang, llm, render, service, voice
+from . import config, doclang, llm, render, service, store, voice
 from .docs import (DOC_TYPES, FIELDS, LANGS, MESSAGES, NO_WORDS, OFFICES, SPEECH_LANG, YES_WORDS, doc_keys,
                    required_keys)
 from .models import (DetectRequest, DetectResponse, DocumentRequest, ExtractRequest, FieldsResponse, FinalizeRequest,
-                     FinalizeResponse, ReadbackRequest, ReadbackResponse, RefreshRequest, VoiceLanguageRequest,
-                     VoiceLanguageResponse)
+                     FinalizeResponse, Petition, PetitionSave, PetitionSummary, ReadbackRequest, ReadbackResponse,
+                     RefreshRequest, VoiceLanguageRequest, VoiceLanguageResponse)
 from .samples import SAMPLES
 
 logging.basicConfig(level=logging.INFO)
@@ -26,7 +26,7 @@ async def lifespan(_app):
 
 
 app = FastAPI(title="Petition Co-Pilot API", version="1.0.0", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_methods=["GET", "POST"],
+app.add_middleware(CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_methods=["GET", "POST", "PUT", "DELETE"],
                    allow_headers=["Content-Type"], expose_headers=["X-Document-Id", "Content-Disposition"])
 
 
@@ -86,6 +86,7 @@ def get_config():
         "mode": _mode(), "model": config.OPENAI_MODEL if llm.available() else None,
         "langs": LANGS, "speech_lang": SPEECH_LANG, "doc_types": doc_types, "offices": OFFICES,
         "voice": voice.status(),
+        "history": store.enabled(),  # saved petitions (local SQLite)
         "questions": {k: f["q"] for k, f in FIELDS.items()},
         "messages": MESSAGES, "yes_words": YES_WORDS, "no_words": NO_WORDS, "samples": samples,
         "rules": {
@@ -140,6 +141,54 @@ def voice_language(req: VoiceLanguageRequest):
         language=d.get("language") or lid.get("language"), confidence=lid.get("confidence", 0.0),
         reason=d.get("reason") if d["action"] != "keep" else (lid.get("reason") or d.get("reason")),
         duration=lid.get("duration"), probabilities=lid.get("probabilities") or {}, audio_result=lid or None)
+
+
+# --------------------------------------------------------------------------- saved petitions (history)
+def _store(fn, *a):
+    """Run a store operation; saving switched off or a broken database is a clear error, never a crash."""
+    try:
+        return fn(*a)
+    except store.StoreDisabled as e:
+        raise HTTPException(503, detail={"code": "STORE_DISABLED", "message": str(e)})
+    except Exception as e:  # sqlite errors: disk full, read-only volume, ...
+        log.exception("petition store failed")
+        raise HTTPException(503, detail={"code": "STORE_ERROR", "message": f"The petition could not be saved: {e}"})
+
+
+def _valid_id(pid: str) -> str:
+    if not (1 <= len(pid) <= 64) or not all(c.isalnum() or c in "-_" for c in pid):
+        raise HTTPException(422, detail={"code": "BAD_ID", "message": "Invalid petition id"})
+    return pid
+
+
+@app.get("/api/petitions", response_model=list[PetitionSummary])
+def list_petitions():
+    return _store(store.list_all)
+
+
+@app.post("/api/petitions", response_model=PetitionSummary)
+def create_petition(req: PetitionSave):
+    return _store(store.save, req.data, req.status)
+
+
+@app.put("/api/petitions/{pid}", response_model=PetitionSummary)
+def update_petition(pid: str, req: PetitionSave):
+    return _store(store.save, req.data, req.status, _valid_id(pid))
+
+
+@app.get("/api/petitions/{pid}", response_model=Petition)
+def get_petition(pid: str):
+    p = _store(store.get, _valid_id(pid))
+    if not p:
+        raise HTTPException(404, detail={"code": "NOT_FOUND", "message": "No saved petition with this id"})
+    return p
+
+
+@app.delete("/api/petitions/{pid}")
+def delete_petition(pid: str):
+    if not _store(store.delete, _valid_id(pid)):
+        raise HTTPException(404, detail={"code": "NOT_FOUND", "message": "No saved petition with this id"})
+    return {"deleted": pid}
 
 
 @app.post("/api/extract", response_model=FieldsResponse)

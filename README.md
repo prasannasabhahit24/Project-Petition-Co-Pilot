@@ -37,7 +37,8 @@ docker compose up --build
 * Put it behind **HTTPS** (a TLS-terminating reverse proxy or your platform's HTTPS). Browsers allow the microphone only on `https://` or `localhost`.
 * The backend runs as an unprivileged user; nginx sends security headers (CSP, `nosniff`, frame and permissions policies) and limits request size.
 * `CORS_ORIGINS` only matters if another site calls the API directly; the app itself does not need it. Avoid `*`.
-* The app stores no case data or audio on the server; a case lives in the citizen's browser. Each microphone utterance is sent to the backend once for the language check, decoded in memory and discarded.
+* **Saved petitions are stored on the server** (SQLite, the `petitions` volume) and the history has **no login**: anyone who can open the site can list, open and delete them. On a public host, either set `PETITION_DB=` (empty: saving and history off, cases then live only in the browser's local draft) or put the whole site behind authentication (for example your reverse proxy's basic auth or SSO).
+* Audio is never stored: each microphone utterance is sent to the backend once for the language check, decoded in memory and discarded.
 
 ### Without Docker (development)
 
@@ -69,6 +70,7 @@ PDF generation needs WeasyPrint's Pango/GTK libraries. These are installed in th
 | `VOICE_LID` | No | `1` | Spoken-language detection for the microphone (local Whisper model, no key). `0` = off. Also a Docker build argument: `VOICE_LID=0 docker compose up --build` builds a smaller image without it. |
 | `VOICE_LID_MODEL` | No | `base` | `tiny` (75 MB, fastest), `base` (140 MB) or `small` (460 MB, about 6× slower on CPU). |
 | `VOICE_LID_THRESHOLDS` | No | `en=0.75,hi=0.9,kn=0.85` | Confidence needed to switch the conversation to that language. |
+| `PETITION_DB` | No | `backend/data/petitions.db` (Docker: `/srv/data/petitions.db`) | Saved petitions (SQLite). Empty = saving and history off. |
 
 Check your key and model: `curl "http://localhost:3000/api/health?deep=true"`.
 
@@ -85,10 +87,18 @@ Check your key and model: `curl "http://localhost:3000/api/health?deep=true"`.
 ## The flow
 
 1. **Setup.** By default, the spoken language, the document type and the document language are all automatic. The writer can fix any of them instead: name-mismatch affidavit, address declaration, or government application / complaint; English, हिन्दी or ಕನ್ನಡ. They also pick the office and the place. The citizen's consent is shown in their language (all three when automatic) and must be ticked.
-2. **Speak.** The citizen tells the story (microphone, typing, or a sample). The transcript is editable. The co-pilot detects the language and the document. If the document is unclear, it asks "Which document do you need?" by voice, with buttons as well. Fields appear on the right, each marked *To confirm*, *Check* or *Missing*.
-3. **Follow-up questions.** Only required fields that are still empty are asked, one at a time, in a fixed order, in the citizen's language. Each is spoken aloud and shown in large text. The first question opens with a line such as "I can help you prepare the complaint.". Later questions start by acknowledging the previous answer. The citizen can answer by voice or typing, or skip ("skip" / "छोड़ें" / "ಬಿಡಿ"). There are at most `MAX_FOLLOWUPS` questions per round.
-4. **Read-back.** The app reads the important details aloud: numbers digit by digit, uncertain names spelled out. The citizen says yes, no, or what to change ("change the address to ..."). Yes and no are accepted in any of the three languages. A correction is applied and only the changed details are read again.
+2. **Speak.** The citizen tells the story (microphone, typing, or a sample). The transcript is editable. The co-pilot detects the language and the document. If the document is unclear, it asks "Which document do you need?" on screen, with buttons; the answer can be spoken or clicked. Fields appear on the right, each marked *To confirm*, *Check* or *Missing*.
+3. **Follow-up questions.** Only required fields that are still empty are asked, one at a time, in a fixed order, in the citizen's language. Each is shown in large text and the microphone listens for the answer; nothing is spoken unless someone presses **🔊 Read aloud**. The first question opens with a line such as "I can help you prepare the complaint.". Later questions start by acknowledging the previous answer. The citizen can answer by voice or typing, or skip ("skip" / "छोड़ें" / "ಬಿಡಿ"). There are at most `MAX_FOLLOWUPS` questions per round.
+4. **Read-back.** The app shows the important details (and reads them aloud when **🔊 Read aloud** is pressed): numbers digit by digit, uncertain names spelled out. The citizen says yes, no, or what to change ("change the address to ..."). Yes and no are accepted in any of the three languages. A correction is applied and only the changed details are read again.
 5. **Review.** Every value is translated into the document language: the fields, the place and the office. The petition writer sees the wording, edits any field and watches a live preview. Values not in the document language are marked. The writer can switch the document language here (the whole document is re-translated), ticks the approval box and generates the A4 PDF.
+6. **Saved petitions.** Every case is saved as it changes (a moment after each change) in a local SQLite database on the server, with its status: *Draft* (still being collected), *Confirmed by citizen* (read-back accepted) or *Approved, PDF made*. The setup screen lists them; **Open** continues a draft where it stopped or reopens a confirmed document in the review (the writer approves again before a new PDF; editing an approved document makes it *Confirmed* again), and **Delete** (click twice) removes one for good. The database holds personal details and never leaves the machine. In Docker it lives in the `petitions` volume, so it survives restarts and rebuilds; `docker compose down -v` deletes it.
+
+### Microphone use
+
+* **Speak first.** Starting a case switches the microphone on; the citizen just talks. It stops by itself after a short pause and fills the fields (or press **Stop and fill fields**). The transcript stays editable; **Fill fields from text** uses the edited text. Typing is always possible instead.
+* **Short answers** to questions are understood in all three languages: names ("my name is ...", "मेरा नाम ... है", "ನನ್ನ ಹೆಸರು ..."), ages and phone numbers in digits, Devanagari / Kannada digits or number words ("nine eight double four ...", "forty two", "नौ आठ ...", "ಒಂಬತ್ತು ಎಂಟು ..."), and son / daughter / wife / husband in any of the languages. An answer that does not give the asked value (for example "father" to "son, daughter or wife?") is asked again, never guessed.
+* **Nothing is lost** when recognition stops or fails: what was heard stays in the text box and in the local draft (also before any field is filled), and the case is saved on the server.
+* **Errors are explained:** a blocked microphone, no microphone, no internet (Chrome and Edge send the audio to their own online speech service) or an unsupported language each give a plain message, and typing takes over. If the browser never starts the recording (an unanswered permission prompt), listening still begins after 4 seconds, and **Type instead** works at once.
 
 ### Language handling
 
@@ -97,6 +107,8 @@ Check your key and model: `curl "http://localhost:3000/api/health?deep=true"`.
 * **Document language** is set once: by the writer, by an explicit request ("write it in Hindi", "ಕನ್ನಡದಲ್ಲಿ ಬರೆಯಿರಿ"), or from the first detected language. After that it **never changes by itself**. If the citizen switches language, the co-pilot asks in the new language whether the document should switch too.
 * **Microphone:** see "Spoken-language detection" below. The citizen just speaks; nobody has to choose a language first.
 * **Language selector:** optional. A language picked at setup (or with "Microphone listens in") is where the microphone *starts*, a preference rather than a lock: a clearly detected other language is still followed (switching away from a picked language needs a stronger signal). Typed text is always detected.
+* **Starting language:** a browser recogniser must be given *some* language before anyone speaks. Without a selection it starts with the language last heard on this device (else the browser's language list), shows "Language: detecting from the voice", and treats it only as a guess until the voice check confirms or corrects it.
+* **Voice output is off by default.** Nothing is spoken when the app opens, a case starts, a question is asked or the details are read back: everything is shown as text. **🔊 Read aloud** on the question, the read-back and the document-language prompt speaks it on request (press again to stop). The microphone works without text-to-speech; while something is read aloud, a waiting question's microphone pauses so it does not hear the app, then listens again.
 
 ### Spoken-language detection (microphone)
 
@@ -185,7 +197,13 @@ Two containers, no database. A case lives in the browser; a draft is kept in `lo
 
 ```bash
 docker compose run --rm backend python -m pytest -q     # or: cd backend && pip install -r requirements.txt && pytest
+cd frontend && npm test                                  # voice layer (Node's own test runner, no extra packages)
 ```
+
+**CI:** `.github/workflows/ci.yml` runs the backend tests, the frontend tests and build, and checks that the Docker setup builds, on every push and pull request. It needs no API key or secret.
+
+* `test_petitions.py`: saved petitions (create, update, list, delete, survives a new connection, invalid input, saving switched off).
+* `frontend/tests/speech.test.mjs`: recognition in the given language, no hang when the recording never starts, immediate cancel, errors reported not thrown, continuous listening restarts without losing text, nothing spoken unless asked, missing text-to-speech voice, yes / no in three languages. Browser speech APIs are replaced by fakes, so these test the app's handling, not the browser's recognition.
 
 All tests pass in Docker:
 
@@ -219,7 +237,9 @@ Outside Docker on Windows, the 9 PDF-rendering tests are skipped because WeasyPr
 * Spoken-language detection is tuned and tested on synthetic speech (neural text-to-speech voices for en-IN, hi-IN and kn-IN, clean and with added noise), not yet on real citizens' voices or real microphones. Indian-accented English is the weakest case for the audio check (it scores partly as Hindi); the transcript checks cover most of it, and the rest ends in "please say it again" rather than in wrong text. Replies shorter than about a second (a name, "yes") are not judged by the audio check. Noisy rooms lead to more "please repeat".
 * Re-transcribing a recording needs Chrome / Edge 135+; elsewhere the citizen repeats once after a switch. A spoken reply ends at the first pause (as before), so a long answer with a pause may be cut short.
 * Recognition quality for Kannada and in noisy rooms varies, which is why every number and name is read back and every field is editable.
-* Tamil and Telugu, saved case history, multi-writer accounts, a database, and offline speech recognition are not built yet.
+* **Speech recognition is the browser's:** Chrome and Edge send the audio to their own online service (no internet, no recognition; Firefox has none). One recognition language must be set before anyone speaks; the language is identified from the voice afterwards by the local check.
+* Saved petitions are for one machine and its writers: there are no user accounts or access control, so anyone who can open the app can see the history. Do not expose a server with real data publicly without adding a login.
+* Tamil and Telugu, multi-writer accounts and offline speech recognition are not built yet.
 * The app prepares documents; it does not give legal advice.
 
 ## Repository layout

@@ -22,7 +22,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 ARG VOICE_LID=1
 ARG VOICE_LID_MODEL=base
 ENV VOICE_LID=${VOICE_LID} VOICE_LID_MODEL=${VOICE_LID_MODEL} VOICE_LID_MODEL_DIR=/srv/models
-RUN mkdir -p /srv/models && chown app /srv/models \
+# /srv/data holds the saved petitions (SQLite); docker-compose.yml mounts a named volume there so they survive
+# rebuilds and restarts. Created here, owned by the app user, so a new volume starts with the right owner.
+ENV PETITION_DB=/srv/data/petitions.db
+RUN mkdir -p /srv/models /srv/data && chown app /srv/models /srv/data \
  && if [ "$VOICE_LID" = "1" ]; then \
       pip install --no-cache-dir -r requirements-voice.txt \
       && (runuser -u app -- python -c "from faster_whisper import WhisperModel; WhisperModel('${VOICE_LID_MODEL}', device='cpu', compute_type='int8', download_root='/srv/models')" \

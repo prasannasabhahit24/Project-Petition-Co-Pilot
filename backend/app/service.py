@@ -16,7 +16,7 @@ log = logging.getLogger("petition.service")
 # --------------------------------------------------------------------------- demo-mode extraction
 _RELATION_WORDS = [  # longest / most specific first (Kannada "ಮಗಳು" contains "ಮಗ")
     ("D/o", ["daughter", "ಮಗಳು", "पुत्री", "बेटी"]),
-    ("W/o", ["wife", "ಪತ್ನಿ", "ಹೆಂಡತಿ", "पत्नी", "बीवी"]),
+    ("W/o", ["wife", "husband", "ಪತ್ನಿ", "ಹೆಂಡತಿ", "ಗಂಡ", "ಪತಿ", "पत्नी", "बीवी", "पति"]),  # "my husband": W/o
     ("S/o", ["son", "ಮಗ", "पुत्र", "बेटा"]),
 ]
 
@@ -247,7 +247,7 @@ def demo_story_fields(doc_type: str, text: str, existing: Optional[dict[str, Opt
 
 
 def _relation_code(text: str) -> Optional[str]:
-    low = text.lower()
+    low = text.lower().replace("ಗಂಡು", "")  # "ಗಂಡು ಮಗ" (a male child) is not "ಗಂಡ" (husband)
     words = set(re.findall(r"\w+", low))
     for code, options in _RELATION_WORDS:
         # whole words for English ("person" is not "son"); Indic words also inside a phrase ("ಮಗಳು")
@@ -261,11 +261,74 @@ def _bare(text: str) -> str:
     return _TRAIL.sub("", _LEAD_IN.sub("", text.strip())).strip(" ,")
 
 
+# Numbers said as words. Recognisers usually write digits, but a phone number said digit by digit often comes back
+# as words ("nine eight double four ..."), and an age sometimes does ("forty two").
+_DIGIT_WORDS = {
+    "zero": 0, "oh": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+    "nine": 9,
+    "शून्य": 0, "एक": 1, "दो": 2, "तीन": 3, "चार": 4, "पांच": 5, "पाँच": 5, "छह": 6, "छः": 6, "छे": 6, "सात": 7,
+    "आठ": 8, "नौ": 9,
+    "ಸೊನ್ನೆ": 0, "ಒಂದು": 1, "ಎರಡು": 2, "ಮೂರು": 3, "ನಾಲ್ಕು": 4, "ಐದು": 5, "ಆರು": 6, "ಏಳು": 7, "ಎಂಟು": 8,
+    "ಒಂಬತ್ತು": 9,
+}
+_TEENS = {"ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
+          "seventeen": 17, "eighteen": 18, "nineteen": 19}
+_TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80,
+         "ninety": 90}
+_REPEAT = {"double": 2, "triple": 3, "दबल": 2, "डबल": 2, "ಡಬಲ್": 2}
+
+
+def spoken_digits(text: str) -> str:
+    """Runs of number words -> digits: "nine eight double four" -> "9844", "forty two" -> "42".
+    Anything else in the text is left as it is."""
+    out, run, value, rep = [], [], None, 1
+
+    def flush():
+        nonlocal run, value
+        if run:
+            out.append("".join(run))
+        elif value is not None:
+            out.append(str(value))
+        run, value = [], None
+
+    for tok in re.split(r"(\s+|-)", text):
+        w = tok.strip().lower().strip(".,")
+        if not w or tok.isspace() or tok == "-":
+            if not (run or value is not None):
+                out.append(tok)
+            continue
+        if w in _REPEAT:
+            rep = _REPEAT[w]
+        elif w in _DIGIT_WORDS and value is not None and value % 10 == 0 and value >= 20 and not run:
+            value += _DIGIT_WORDS[w]  # "forty two"
+        elif w in _DIGIT_WORDS:
+            if value is not None:
+                flush()
+            run.append(str(_DIGIT_WORDS[w]) * rep)
+            rep = 1
+        elif w in _TENS or w in _TEENS:
+            flush()
+            value = _TENS.get(w) or _TEENS.get(w)
+        elif w == "hundred" and (run or value is not None):
+            base = int("".join(run)) if run else value
+            run, value = [], base * 100
+        else:
+            flush()
+            if out and not out[-1].isspace():
+                out.append(" ")
+            out.append(tok)
+            rep = 1
+    flush()
+    return "".join(out).strip()
+
+
 def _demo_answer(doc_type: str, focus: str, text: str, existing: dict[str, Optional[str]]) -> list[dict]:
     """The citizen answered the question about `focus`. The reply may also carry other details: they are filled
     too (but never over a value that is already there; extract() enforces that). If the reply does not clearly
     give the asked value, the asked field is left empty so the question is asked again instead of guessed."""
     ftype = FIELDS[focus]["type"]
+    if ftype in ("number", "phone"):
+        text = spoken_digits(text)
     extra = {f["key"]: f["value"] for f in demo_story_fields(doc_type, text, existing, focus)
              if f["key"] not in ("subject", "request_details") or f["key"] == focus}
     value: Optional[str] = extra.pop(focus, None)

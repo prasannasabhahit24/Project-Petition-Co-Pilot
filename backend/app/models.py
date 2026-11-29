@@ -150,3 +150,25 @@ class DocumentRequest(BaseModel):
     writer_approved: bool = False
     # the writer has seen the language warnings and keeps these values as written (e.g. an official name)
     allow_mixed_language: bool = False
+
+
+# --------------------------------------------------------------------------- saved petitions (history)
+class PetitionSave(BaseModel):
+    """The whole case as the browser holds it (setup, fields, story, document wording, ...), saved as is."""
+    status: Literal["draft", "confirmed", "approved"] = "draft"
+    data: dict
+
+
+class PetitionSummary(BaseModel):
+    id: str
+    created_at: str
+    updated_at: str
+    status: str
+    doc_type: Optional[str] = None
+    language: Optional[str] = None
+    doc_language: Optional[str] = None
+    title: str = ""
+
+
+class Petition(PetitionSummary):
+    data: dict

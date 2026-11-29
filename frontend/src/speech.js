@@ -12,15 +12,27 @@ export const ttsSupported = typeof window !== 'undefined' && 'speechSynthesis' i
 const normConf = (c) => (typeof c === 'number' && c > 0 ? c : null)
 
 let active = null // the one-shot recognition in progress, so it can be cancelled
+let pending = null // a one-shot listen still waiting for the microphone recording to start
 
 export function stopListening() {
   if (active) active.finish({ error: 'aborted' })
+  if (pending) pending.cancel()
 }
 
 /** Listen for one phrase. Resolves {text, confidence, lang, audio} or {error, lang, audio}. Never rejects.
  *  capture: also record the phrase (audio = Blob | null) for the language check. */
 export async function listenOnce(lang, { onInterim, timeoutMs = 12000, capture = false } = {}) {
-  const cap = capture ? await startCapture() : null
+  let cancel
+  const cancelled = new Promise((r) => { cancel = () => r('cancelled') })
+  const me = { cancel }
+  pending = me
+  const starting = capture ? startCapture() : Promise.resolve(null)
+  const cap = await Promise.race([starting, cancelled])
+  if (pending === me) pending = null
+  if (cap === 'cancelled') { // "Type instead", "Skip" or "Read aloud" was pressed while the recording was starting
+    starting.then((h) => h && h.stop())
+    return { error: 'aborted', lang, audio: null }
+  }
   const r = await listenOnceRaw(lang, { onInterim, timeoutMs })
   const audio = cap ? await cap.stop() : null
   if (cap && r.error === 'audio-capture') { // this device cannot record and recognise at the same time
@@ -115,6 +127,7 @@ export function createContinuous(lang, { onText, onInterim, onError, onEnd, onSi
         return // onend restarts the recogniser
       }
       wanted = false
+      if (cap) { const c = cap; cap = null; c.then((h) => h && h.stop()) } // release the microphone recording
       onError(e.error || 'error')
     }
     rec.onend = () => {
@@ -143,15 +156,21 @@ export function createContinuous(lang, { onText, onInterim, onError, onEnd, onSi
 const MR = typeof window !== 'undefined' ? window.MediaRecorder : null
 export const captureSupported = !!(MR && typeof navigator !== 'undefined' && navigator.mediaDevices
   && navigator.mediaDevices.getUserMedia)
+const CAPTURE_WAIT_MS = 4000
 let captureOff = false // set when this device cannot record and recognise at the same time
 
 /** Record the microphone in memory, at most maxMs. Resolves { stop(): Promise<Blob|null> } or null. */
 export async function startCapture(maxMs = 30000) {
   if (!captureSupported || captureOff) return null
-  let stream
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })
-  } catch { return null }
+  // Never wait for the recording for long: a permission prompt left open (or a busy device) must not keep the
+  // co-pilot stuck in "Listening". Without the recording, speech is still recognised; only the language check
+  // of that utterance is skipped.
+  const got = navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })
+  const stream = await Promise.race([got, new Promise((r) => setTimeout(() => r(null), CAPTURE_WAIT_MS))]).catch(() => null)
+  if (!stream) {
+    got.then((st) => st.getTracks().forEach((t) => t.stop())).catch(() => {}) // arrived late: release it
+    return null
+  }
   const release = () => stream.getTracks().forEach((t) => t.stop())
   const mime = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/mp4']
     .find((m) => MR.isTypeSupported && MR.isTypeSupported(m))
@@ -289,9 +308,11 @@ export async function speak(text, lang) {
       u.rate = 0.92
       const t = setTimeout(() => resolve(false), 4000 + part.length * 120)
       u.onend = () => { clearTimeout(t); resolve(true) }
-      u.onerror = () => { clearTimeout(t); resolve(false) }
+      // cancelled (Stop pressed, or a new page / question): not an error, and no "no voice" note
+      u.onerror = (e) => { clearTimeout(t); resolve(e && (e.error === 'interrupted' || e.error === 'canceled') ? 'aborted' : false) }
       window.speechSynthesis.speak(u)
     })
+    if (ok === 'aborted') return { spoken: false, reason: 'aborted' }
     if (!ok) return { spoken: false, reason: 'error' }
   }
   return { spoken: true }

@@ -30,3 +30,7 @@ htmlcov/
 .vite/
 .DS_Store
 Thumbs.db
+
+# saved petitions (personal data): local SQLite, never committed
+backend/data/
+*.db

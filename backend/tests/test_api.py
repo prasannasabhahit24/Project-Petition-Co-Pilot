@@ -96,6 +96,39 @@ def test_native_digits_and_validation():
     assert age["fields"]["age"]["issues"]
 
 
+@pytest.mark.parametrize("lang,said", [
+    ("en", "nine eight seven six five four three two one zero"),
+    ("en", "my number is nine eight double seven six five four three two one"),
+    ("hi", "नौ आठ सात छह पांच चार तीन दो एक शून्य"),
+    ("kn", "ಒಂಬತ್ತು ಎಂಟು ಏಳು ಆರು ಐದು ನಾಲ್ಕು ಮೂರು ಎರಡು ಒಂದು ಸೊನ್ನೆ"),
+])
+def test_phone_said_as_number_words(lang, said):
+    # a mobile number said digit by digit often comes back from the recogniser as words
+    r = extract("govt_application", lang, said, mode="answer", focus_field="phone")
+    v = r["fields"]["phone"]["value"]
+    assert v in ("9876543210", "9877654321") and not r["fields"]["phone"]["issues"]
+
+
+@pytest.mark.parametrize("said,age", [("forty two", "42"), ("I am forty two years old", "42"), ("42 साल", "42"),
+                                      ("೪೨ ವರ್ಷ", "42")])
+def test_short_spoken_age_answers(said, age):
+    assert extract("address_declaration", "en", said, mode="answer", focus_field="age")["fields"]["age"]["value"] == age
+
+
+@pytest.mark.parametrize("said,code", [("husband", "W/o"), ("he is my husband", "W/o"), ("पति", "W/o"),
+                                       ("ಗಂಡ", "W/o"), ("ಅವರ ಗಂಡು ಮಗ", "S/o"), ("son", "S/o"), ("बेटी", "D/o")])
+def test_short_spoken_relation_answers(said, code):
+    r = extract("address_declaration", "en", said, mode="answer", focus_field="relation")
+    assert r["fields"]["relation"]["value"] == code
+
+
+def test_relation_answer_that_does_not_say_son_daughter_or_wife_is_asked_again():
+    # "father" does not say whether the speaker is the son or the daughter: never guessed
+    r = extract("address_declaration", "en", "father", mode="answer", focus_field="relation")
+    assert not r["fields"]["relation"]["value"]
+    assert "relation" in r["missing_required"]
+
+
 def test_pin_code_note_and_identical_names_issue():
     res = sample_story("name_mismatch", "hi")
     assert any("PIN" in n for n in res["fields"]["address"]["notes"])  # soft warning, not a blocker
