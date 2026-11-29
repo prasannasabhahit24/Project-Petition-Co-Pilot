@@ -1,34 +1,56 @@
 # Petition Co-Pilot
 
-**A voice-first co-pilot for petition writers.** A citizen explains their problem out loud in Kannada, Hindi or English. The app drafts the affidavit or application, asks for anything missing, reads the key details back for confirmation, and produces a print-ready PDF that the petition writer reviews and approves.
+**A voice-first co-pilot for petition writers.** A citizen explains their problem out loud in Kannada, Hindi or English. The co-pilot works out which language they speak and which document they need. It replies in their language and asks only for what is missing, one question at a time. Then it reads the key details back for confirmation and produces a print-ready PDF, written entirely in one language, for the petition writer to review and approve.
 
 Built for the Wispr x Scaler Hackathon (theme: voice-first products for India).
+
+```
+Citizen: "ನಮ್ಮ ಊರಿನಲ್ಲಿ ಬೀದಿ ದೀಪ ಕೆಲಸ ಮಾಡುತ್ತಿಲ್ಲ. ನಾನು ದೂರು ಸಲ್ಲಿಸಬೇಕು."
+Co-pilot: "ನಿಮ್ಮ ದೂರನ್ನು ಸಿದ್ಧಪಡಿಸಲು ಸಹಾಯ ಮಾಡುತ್ತೇನೆ. ದಯವಿಟ್ಟು ನಿಮ್ಮ ಪೂರ್ಣ ಹೆಸರನ್ನು ತಿಳಿಸಿ."
+          (Kannada detected, complaint detected, problem already captured, so it asks for the name next)
+```
 
 ## Run it
 
 ```bash
-git clone <this repo> && cd petition-copilot
+git clone https://github.com/prasannasabhahit24/Project-Petition-Co-Pilot.git
+cd Project-Petition-Co-Pilot/Documents/petition-copilot/petition-copilot
 docker compose up --build
 ```
 
-Open **http://localhost:3000** in **Chrome or Edge** (needed for browser speech recognition; `localhost` counts as a secure origin, so the microphone works).
+Open **http://localhost:3000** in **Chrome or Edge**. These browsers are needed for speech recognition; `localhost` counts as a secure origin, so the microphone works.
 
-That is all. With no configuration the app starts in **demo mode** (see below). To switch on full AI extraction:
+That is all. With no configuration the app starts in **demo mode** (see below). To switch on full AI extraction and translation:
 
 ```bash
 cp .env.example .env      # then put your key in OPENAI_API_KEY=
 docker compose up --build
 ```
 
+`.env` is git-ignored. Never commit it.
+
+### Without Docker (development)
+
+```bash
+# backend (Python 3.13), port 8000
+cd backend && pip install -r requirements.txt
+uvicorn app.main:app --reload --port 8000
+
+# frontend, port 5173 (proxies /api to :8000)
+cd frontend && npm install && npm run dev
+```
+
+PDF generation needs WeasyPrint's Pango/GTK libraries. These are installed in the Docker image but are usually missing on Windows, so use Docker for PDFs there. Everything else works natively.
+
 ### Environment variables
 
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
-| `OPENAI_API_KEY` | No | empty | Enables live extraction from free speech and translation / transliteration into the document language. Empty = demo mode. |
-| `OPENAI_MODEL` | No | `gpt-4o-mini` | Model for extraction and wording. |
+| `OPENAI_API_KEY` | No | empty | Enables model extraction from free speech and full translation into the document language. Empty = demo mode. |
+| `OPENAI_MODEL` | No | `gpt-4o-mini` | Model for extraction, classification and wording. |
 | `OPENAI_FALLBACK_MODELS` | No | `gpt-6-luna,gpt-5.4-mini` | Tried in order if `OPENAI_MODEL` is unknown or retired. |
 | `LLM_TIMEOUT_SECONDS` | No | `25` | Per-request timeout. |
-| `MAX_FOLLOWUPS` | No | `5` | Maximum follow-up questions per round. |
+| `MAX_FOLLOWUPS` | No | `10` | Maximum follow-up questions per round. |
 | `PDF_FOOTER_NOTE` | No | `1` | `0` removes the "Prepared with AI assistance" line from the PDF footer. |
 
 Check your key and model: `curl "http://localhost:3000/api/health?deep=true"`.
@@ -37,49 +59,65 @@ Check your key and model: `curl "http://localhost:3000/api/health?deep=true"`.
 
 | | Demo mode (no key) | Live mode (`OPENAI_API_KEY` set) |
 |---|---|---|
-| Flow, UI, voice prompts, read-back, validation, PDF | Works | Works |
+| Flow, UI, voice prompts, follow-ups, read-back, validation, PDF | Works | Works |
+| Language and document-type detection | Works (keyword and script rules) | Same rules; the model decides only when they cannot |
 | "Try a sample story" buttons | Fill fields from built-in samples | Run through the real model |
-| Free speech | Not analysed (shown honestly in a banner). Questions are answered one by one and each answer goes straight into the asked field | Extracted into fields by the model |
-| Translation into the document language | Not done (a note is shown; values stay as spoken and are editable) | Names transliterated, descriptions translated and formalised |
+| Free speech | Scanned for simple details: name, age, phone, address, since-when, and the problem in the citizen's own words. The rest is asked as questions | Extracted into fields by the model |
+| Translation into the document language | Built-in translator: sample phrases, common document names, address words and known places, dates, Kannada ↔ Hindi script for names. Anything else is **flagged**, never guessed | Every value translated by the model, retried once if still mixed |
 
 ## The flow
 
-1. **Setup.** Writer picks the document (name-mismatch affidavit, address declaration, government application), the spoken language, the document language, the office and the place. The citizen's consent is shown in their own language and must be ticked.
-2. **Speak.** The citizen tells the story (microphone, typing, or a sample). The live transcript is editable. Fields appear on the right, each marked *To confirm*, *Check* or *Missing*.
-3. **Follow-up questions.** Required fields still empty are asked one at a time, in a fixed order, in the citizen's language, spoken aloud and shown in large text. At most 5 per round.
-4. **Read-back.** The app reads the important details aloud: numbers digit by digit, uncertain names spelled out. The citizen says yes, no, or what to change ("change the address to ..."); a correction is applied and only the changed details are read again.
-5. **Review.** The petition writer sees the formal wording, edits any field, sees a live preview, ticks the approval box and generates the A4 PDF.
+1. **Setup.** By default, the spoken language, the document type and the document language are all automatic. The writer can fix any of them instead: name-mismatch affidavit, address declaration, or government application / complaint; English, हिन्दी or ಕನ್ನಡ. They also pick the office and the place. The citizen's consent is shown in their language (all three when automatic) and must be ticked.
+2. **Speak.** The citizen tells the story (microphone, typing, or a sample). The transcript is editable. The co-pilot detects the language and the document. If the document is unclear, it asks "Which document do you need?" by voice, with buttons as well. Fields appear on the right, each marked *To confirm*, *Check* or *Missing*.
+3. **Follow-up questions.** Only required fields that are still empty are asked, one at a time, in a fixed order, in the citizen's language. Each is spoken aloud and shown in large text. The first question opens with a line such as "I can help you prepare the complaint.". Later questions start by acknowledging the previous answer. The citizen can answer by voice or typing, or skip ("skip" / "छोड़ें" / "ಬಿಡಿ"). There are at most `MAX_FOLLOWUPS` questions per round.
+4. **Read-back.** The app reads the important details aloud: numbers digit by digit, uncertain names spelled out. The citizen says yes, no, or what to change ("change the address to ..."). Yes and no are accepted in any of the three languages. A correction is applied and only the changed details are read again.
+5. **Review.** Every value is translated into the document language: the fields, the place and the office. The petition writer sees the wording, edits any field and watches a live preview. Values not in the document language are marked. The writer can switch the document language here (the whole document is re-translated), ticks the approval box and generates the A4 PDF.
 
-### Language and document detection
+### Language handling
 
-* **Spoken language** is detected from what the citizen says, by script, plus romanised Hindi / Kannada word lists (`backend/app/detect.py`). The co-pilot replies in that language. If the citizen switches mid-conversation, it follows them and asks, in the new language, whether the document should switch too. Short answers such as names and numbers never trigger a switch.
-* **Document type** is picked from the story ("no streetlight… I want to submit a complaint" → application / complaint). If it is unclear, the citizen is asked which document they need.
-* **Document language** follows the citizen unless they ask for one ("write it in Hindi") or the writer picks one.
-* The writer can still fix any of these by hand in setup or on the capture screen. Browser speech recognition cannot detect languages by itself, so the microphone starts in the device language and follows once the language is known.
-* Saying "skip" / "छोड़ें" / "ಬಿಡಿ" skips a question. The word is never written into the field.
+* **Spoken language** is detected from each utterance (`backend/app/detect.py`). It uses the script (Kannada, Devanagari, Latin), romanised Hindi and Kannada word lists ("mera naam … hai", "nanna hesaru …"), and English function words. Code-mixed speech ("ನನ್ನ Aadhaar card ನಲ್ಲಿ …") is detected by its main language.
+* **Switching mid-conversation:** the co-pilot follows the citizen. Its next question comes in the new language. Short answers (names, numbers, a bare address) never trigger a switch.
+* **Document language** is set once: by the writer, by an explicit request ("write it in Hindi", "ಕನ್ನಡದಲ್ಲಿ ಬರೆಯಿರಿ"), or from the first detected language. After that it **never changes by itself**. If the citizen switches language, the co-pilot asks in the new language whether the document should switch too.
+* **Microphone:** browser speech recognition cannot detect the language by itself. In automatic mode it starts in the device's language and follows once the language is known. The writer can set it with the "Microphone listens in" control. Typed text is always detected.
+
+### One document, one language
+
+A Hindi document is entirely in Hindi, and the same goes for Kannada and English. Only proper nouns written in that language's script, digits and capitalised identifiers (PAN, PIN) are allowed through.
+
+* **Template wording** (titles, recipient, salutation, oath, closing, labels) is fixed, reviewed text per language (`backend/app/render.py`).
+* **Captured values** can be in any language: whatever the citizen spoke at that moment. `POST /api/finalize` checks **each value on its own** and translates it (`backend/app/doclang.py`):
+  * *Live mode:* the prompt names the target language and requires every value to be written entirely in it, in its script. Names are transliterated, never translated. Addresses come back as an address, not a sentence. Values that are still mixed are sent once more with an explicit retry instruction.
+  * *Demo mode, or AI down:* the built-in translator, as described above.
+* **Validation:** `POST /api/preview` returns `language_issues`, and the review screen shows them on the affected fields. `POST /api/pdf` returns **409 `MIXED_LANGUAGE`** until they are fixed, or until the writer ticks "Keep these values as written" (for an official name that must stay as written).
 
 ### When things go wrong
 
 | Situation | What happens |
 |---|---|
-| Nothing heard / speech confidence below 0.6 | Spoken and on-screen "please repeat that part"; after two failed tries a typing box appears pre-filled with what was heard, so it can be fixed instead of guessed |
+| Nothing heard / speech confidence below 0.6 | Spoken and on-screen "please repeat that part". After two failed tries a typing box appears, pre-filled with what was heard, so it can be fixed instead of guessed |
 | Accent or dialect errors | The transcript is editable; low-confidence values are flagged *Unsure* and spelled out at read-back |
-| Code-mixed speech (Kannada + English, Hinglish) | Accepted as one stream; document names such as "Aadhaar card" stay as spoken |
+| Code-mixed speech (Kannada + English, Hinglish) | Accepted as one stream and detected by its main language; values are translated into the document language at review |
+| Document type unclear from the story | The citizen is asked which document they need (voice or buttons); the writer can also pick it on the right |
+| Citizen switches language | The conversation follows; the document language changes only if confirmed |
+| A value cannot be translated (demo mode) | Left as captured, marked on the review screen, PDF blocked until rewritten or explicitly accepted |
 | Misheard numbers | Native-script digits are converted, phone / age / PIN are validated in code (not by the model), and numbers are read digit by digit |
 | Contradiction (identical names in a *name mismatch* affidavit) | Flagged with an explanation |
-| AI service down or model retired | Model fallback chain; if all fail, a clear message and the fields can be typed by hand; nothing is lost |
+| AI service down or model retired | Model fallback chain. If all fail: extraction shows a clear message and fields can be typed by hand; translation falls back to the built-in translator. Nothing is lost |
 | No microphone / unsupported browser | Banner; typing and sample stories still work |
 | No voice installed for the language | The prompt is shown as text instead (browser voices differ per device) |
 
 ### Safety rules enforced in code
 
-* The AI never writes questions or legal boilerplate. Both are fixed, reviewed strings (`backend/app/docs.py`, `backend/app/render.py`).
-* The model may not change any number when re-wording: if the digits differ, the original value is kept.
+* The AI never writes questions or legal boilerplate. Questions, acknowledgements and prompts are fixed, reviewed strings in all three languages (`backend/app/docs.py`), and the legal wording is fixed too (`backend/app/render.py`).
+* Nothing is invented: a field not stated is asked, never guessed. "Skip" is never written into a field.
+* The model may not change any number when re-wording. The digits must be the same, though their order may change with the grammar; otherwise the original value is kept.
 * A value edited by the writer is never overwritten by the AI.
-* `POST /api/pdf` returns **409** unless the citizen confirmed the read-back, the writer approved, every required field is present and every required field is confirmed.
+* `POST /api/pdf` returns **409** unless:
+  * the citizen confirmed the read-back,
+  * the writer approved,
+  * every required field is present and confirmed,
+  * and the document is in a single language (or the writer accepted the flagged values).
 * Each PDF carries a content-derived document ID in the footer.
-* **One document, one language** (`backend/app/doclang.py`). Every value printed in the document is checked against the document language: the fields, the place and a typed office name. Each value is checked separately, whatever language it was captured in. Preview lists anything that doesn't match. `POST /api/pdf` returns **409 `MIXED_LANGUAGE`** unless it is fixed, or the writer ticks "keep these values as written".
-* Translation: with an API key, the model is told to write every value entirely in the document language, with one retry for anything still mixed. Without a key, or if the AI is down, a built-in translator covers the sample stories, common document names, address words and known places, and "Month YYYY" dates. It also converts names between Devanagari and Kannada script. Anything else is flagged for the writer, never guessed.
 
 ## Architecture (as built)
 
@@ -89,11 +127,12 @@ Browser (React + Vite, served by nginx)
   |  /api/*  (nginx proxy)
   v
 FastAPI backend (Python 3.13)
-  |- /api/extract    OpenAI structured output (JSON schema) -> fields   [demo mode: samples]
+  |- /api/detect     spoken language, document type, requested document language   (deterministic; model only as tie-breaker)
+  |- /api/extract    fields from speech: OpenAI structured output [demo: samples + simple patterns]; language follow; skip
   |- /api/refresh    validation + next follow-up question (deterministic)
   |- /api/readback   spoken summary (digit-by-digit, spelled names)
-  |- /api/finalize   re-word / transliterate into the document language, digits guarded
-  |- /api/preview    HTML preview  |  /api/pdf  approval-gated A4 PDF (WeasyPrint + Noto fonts)
+  |- /api/finalize   every value -> document language (model or built-in translator), digits guarded, language check
+  |- /api/preview    HTML preview + language issues  |  /api/pdf  approval- and language-gated A4 PDF (WeasyPrint + Noto fonts)
 ```
 
 Two containers, no database. A case lives in the browser; a draft is kept in `localStorage` so a refresh does not lose it. The backend is stateless and stores no audio or case data.
@@ -103,22 +142,44 @@ Two containers, no database. A case lives in the browser; a draft is kept in `lo
 | Dependency | Used for | Notes |
 |---|---|---|
 | Browser Web Speech API (Chrome / Edge) | Speech recognition and read-back voice | In Chrome the audio is processed by Google's speech service; this app does not record or store audio |
-| OpenAI API (optional) | Field extraction, document wording | Text only; model configurable |
+| OpenAI API (optional) | Field extraction, document wording and translation, classification when the rules cannot decide | Text only; model configurable |
 | WeasyPrint + Noto fonts | PDF rendering with correct Kannada / Devanagari shaping | Runs locally in the backend container |
 
 ## Tests
 
 ```bash
-docker compose run --rm backend python -m pytest -q     # or: cd backend && pip install -r requirements.txt pytest httpx && pytest
+docker compose run --rm backend python -m pytest -q     # or: cd backend && pip install -r requirements.txt && pytest
 ```
 
-31 tests cover follow-up order and limits, validation, read-back, the approval gate, PDF generation for all 3 documents x 3 languages, and the OpenAI code path with a fake client (including model fallback and the digit guard).
+110 tests, all passing in Docker:
+
+* `test_api.py`:
+  * follow-up order and limits
+  * validation and read-back
+  * the approval gate
+  * PDF generation for all 3 documents × 3 languages
+  * the OpenAI path with a fake client (model fallback, digit guard)
+* `test_language.py`:
+  * language and document-type detection for every sample, romanised and code-mixed speech
+  * the three spec examples (the first question matches word for word)
+  * full conversations to a finished document in en / hi / kn
+  * skip, and language switching (including short answers that must *not* switch)
+  * demo-mode free-speech extraction
+* `test_doclang.py`:
+  * the mixed-language bug (Kannada + English values in a Hindi document)
+  * every sample rendered in every document language with no foreign words in the visible text
+  * the `MIXED_LANGUAGE` PDF gate
+  * name transliteration
+  * API mode: prompt wording, retry, number reordering, fallback when the AI is down
+
+Outside Docker on Windows, the 9 PDF-rendering tests fail because WeasyPrint's system libraries are missing; everything else passes.
 
 ## Known limits (honest list)
 
-* Hindi and Kannada legal wording is a first draft and must be reviewed by a native-speaking petition writer or advocate before real use.
+* Hindi and Kannada legal wording, questions and translation tables are a first draft. They must be reviewed by a native-speaking petition writer or advocate before real use.
 * The OpenAI path is covered by tests with a fake client; run `/api/health?deep=true` with your own key to confirm it live.
-* Browser speech recognition quality for Kannada and for noisy rooms varies; this is why every number and name is read back and every field is editable.
+* **Demo mode cannot translate arbitrary sentences.** Text outside its tables stays as spoken and is flagged for the writer. Names typed in Latin letters are not converted into Hindi or Kannada script without a key. Names converted between Kannada and Hindi script carry a "please check the spelling" note.
+* Browser speech recognition cannot detect the spoken language; the microphone follows once the language is detected from text. Recognition quality for Kannada and in noisy rooms varies, which is why every number and name is read back and every field is editable.
 * Tamil and Telugu, saved case history, multi-writer accounts, a database, and offline speech recognition are not built yet.
 * The app prepares documents; it does not give legal advice.
 
@@ -126,8 +187,18 @@ docker compose run --rm backend python -m pytest -q     # or: cd backend && pip 
 
 ```
 docker-compose.yml          one command start
-backend/app/                docs.py (fields, questions, messages) | service.py (case logic) | llm.py | render.py (templates + PDF) | main.py (API)
-backend/tests/              pytest suite
+.env.example                configuration template (copy to .env; .env is git-ignored)
+backend/app/
+  main.py                   API endpoints and gates
+  service.py                case logic: merge fields, follow-up questions, read-back, demo-mode extraction
+  detect.py                 spoken language, document type, requested document language, skip words
+  doclang.py                one-language check and built-in translator
+  docs.py                   fields, questions, acknowledgements and messages in en / hi / kn
+  llm.py                    OpenAI calls: extraction, classification, document wording
+  render.py                 legal wording per language, HTML and PDF
+  validate.py               numbers, phones, ages, PIN codes, relations (code, not the model)
+  samples.py                sample stories (one per document and language)
+backend/tests/              pytest suite (test_api, test_language, test_doclang)
 frontend/src/               App.jsx (flow) | speech.js (voice layer) | components.jsx | styles.css
 docs/                       architecture notes
 ```
