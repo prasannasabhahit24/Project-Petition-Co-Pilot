@@ -7,7 +7,6 @@ import base64
 import io
 import wave
 
-import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
@@ -169,13 +168,14 @@ def test_config_and_health_report_the_voice_check():
 
 
 # ---------------------------------------------------------------- the real model (skipped when not installed)
-def _wav(samples: np.ndarray) -> bytes:
+def _silent_wav(n_samples: int) -> bytes:
+    """A silent 16 kHz mono WAV, built with the standard library (numpy is only installed with the voice extras)."""
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(16000)
-        w.writeframes((samples * 32767).astype(np.int16).tobytes())
+        w.writeframes(b"\x00\x00" * n_samples)
     return buf.getvalue()
 
 
@@ -186,8 +186,8 @@ def model():
 
 
 def test_model_silence_and_short_clips(model):
-    assert voice.identify(_wav(np.zeros(16000 * 3, np.float32)))["reason"] == "silence"
-    assert voice.identify(_wav(np.zeros(8000, np.float32)))["reason"] == "too_short"
+    assert voice.identify(_silent_wav(16000 * 3))["reason"] == "silence"
+    assert voice.identify(_silent_wav(8000))["reason"] == "too_short"
 
 
 def test_model_rejects_non_audio(model):
