@@ -100,7 +100,7 @@ export function createContinuous(lang, { onText, onInterim, onError, onEnd, onSi
     stopListening()
     wanted = true
     heard = false
-    cap = capture ? startCapture(120000) : null
+    cap = capture ? startCapture(120000, Infinity) : null // never blocks: wait for the permission prompt
     rec = new SR()
     rec.lang = lang
     rec.continuous = true
@@ -159,14 +159,16 @@ export const captureSupported = !!(MR && typeof navigator !== 'undefined' && nav
 const CAPTURE_WAIT_MS = 4000
 let captureOff = false // set when this device cannot record and recognise at the same time
 
-/** Record the microphone in memory, at most maxMs. Resolves { stop(): Promise<Blob|null> } or null. */
-export async function startCapture(maxMs = 30000) {
+/** Record the microphone in memory, at most maxMs. Resolves { stop(): Promise<Blob|null> } or null.
+ *  waitMs: how long to wait for the recording to start (a one-shot listen waits for it before listening). */
+export async function startCapture(maxMs = 30000, waitMs = CAPTURE_WAIT_MS) {
   if (!captureSupported || captureOff) return null
   // Never wait for the recording for long: a permission prompt left open (or a busy device) must not keep the
   // co-pilot stuck in "Listening". Without the recording, speech is still recognised; only the language check
   // of that utterance is skipped.
   const got = navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })
-  const stream = await Promise.race([got, new Promise((r) => setTimeout(() => r(null), CAPTURE_WAIT_MS))]).catch(() => null)
+  const stream = await (waitMs === Infinity ? got
+    : Promise.race([got, new Promise((r) => setTimeout(() => r(null), waitMs))])).catch(() => null)
   if (!stream) {
     got.then((st) => st.getTracks().forEach((t) => t.stop())).catch(() => {}) // arrived late: release it
     return null

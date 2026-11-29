@@ -221,11 +221,46 @@ def requested_doc_language(text: str) -> Optional[str]:
 # --------------------------------------------------------------------------- skip
 _SKIP = [
     r"\bskip\b", r"\bnot applicable\b",r"\bdon'?t know\b", r"\bno idea\b", r"\bpass\b",
+    r"\bdo not know\b", r"\bdon'?t remember\b", r"\bdo not remember\b", r"\bnot sure\b",
+    r"\bdon'?t have\b", r"\bdo not have\b",  # "I don't have one" (a phone number, a document)
     r"\bchhod", r"\bpata nahi\b", r"\bgottilla\b", r"\bbidi\b",
     "छोड़", "छोड़", "लागू नहीं", "पता नहीं", "मालूम नहीं", "कोई नहीं",
+    "नहीं पता", "नहीं मालूम", "याद नहीं",  # "मुझे नहीं पता" (word order), "I don't remember"
     "ಬಿಡಿ", "ಬಿಟ್ಟುಬಿಡಿ", "ಅನ್ವಯಿಸುವುದಿಲ್ಲ", "ಗೊತ್ತಿಲ್ಲ", "ಯಾವುದೂ ಇಲ್ಲ",
+    "ಗೊತ್ತು ಇಲ್ಲ", "ನೆನಪಿಲ್ಲ",  # "I don't remember"
 ]
 _SKIP_RE = [re.compile(p, re.I) for p in _SKIP]
+
+
+# A reply that is not an answer at all: a request to repeat, a filler, an acknowledgement. Matched against the
+# WHOLE reply only (after dropping punctuation and "please"), so a real answer that contains such a word is kept.
+# Nothing is written into the field and the same question is asked again, never stored as the value.
+_NON_ANSWER = {
+    # English
+    "uh", "um", "umm", "hmm", "hm", "huh", "ah", "oh", "ok", "okay", "yes", "yeah", "no", "what", "sorry", "pardon",
+    "repeat", "again", "wait", "one minute", "one second", "say again", "say that again", "say it again",
+    "come again", "repeat that", "repeat it", "can you repeat", "can you repeat that", "could you repeat that",
+    "i didn't understand", "i did not understand", "i don't understand", "what did you say", "sorry what",
+    # Hindi
+    "क्या", "हाँ", "हां", "हाँ जी", "हां जी", "हम्म", "अच्छा", "ठीक है", "जी", "जी हाँ", "नहीं", "फिर से", "दोबारा", "फिर से बोलिए",
+    "दोबारा बोलिए", "फिर से बताइए", "समझ नहीं आया", "एक मिनट", "रुकिए", "क्या कहा", "माफ़ कीजिए",
+    # Kannada
+    "ಏನು", "ಏನ್", "ಹಾಂ", "ಹೌದು", "ಇಲ್ಲ", "ಸರಿ", "ಓಕೆ", "ಮತ್ತೆ ಹೇಳಿ", "ಮತ್ತೊಮ್ಮೆ ಹೇಳಿ", "ಅರ್ಥ ಆಗಲಿಲ್ಲ",
+    "ಅರ್ಥವಾಗಲಿಲ್ಲ", "ಒಂದು ನಿಮಿಷ", "ಏನು ಹೇಳಿದಿರಿ", "ಕ್ಷಮಿಸಿ",
+}
+_LEAD_SORRY = re.compile(r"^(?:sorry|excuse me|माफ़ कीजिए|माफ कीजिए|ಕ್ಷಮಿಸಿ)\s+")
+_POLITE = re.compile(r"\b(?:please|sir|madam|ma'am)\b|कृपया|ಜೀ|ದಯವಿಟ್ಟು|\bji\b", re.I)
+
+
+def is_non_answer(text: str) -> bool:
+    """True when the whole reply is a filler or a request to repeat ("what?", "sorry, can you repeat that",
+    "क्या?", "ಮತ್ತೆ ಹೇಳಿ"), not a value for the question."""
+    t = _POLITE.sub(" ", (text or "").lower())
+    t = re.sub(r"[.,!?।;:'\"“”‘’…-]+", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    t = t.replace("didn t", "didn't").replace("don t", "don't")
+    t = _LEAD_SORRY.sub("", t).strip() or t  # "sorry, can you repeat that" -> "can you repeat that"
+    return bool(t) and t in _NON_ANSWER
 
 
 def is_skip(text: str) -> bool:

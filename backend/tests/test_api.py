@@ -129,6 +129,55 @@ def test_relation_answer_that_does_not_say_son_daughter_or_wife_is_asked_again()
     assert "relation" in r["missing_required"]
 
 
+@pytest.mark.parametrize("doc,key,said", [
+    ("address_declaration", "address", "what?"),
+    ("address_declaration", "address", "Sorry, can you repeat that please?"),
+    ("address_declaration", "full_name", "hmm"),
+    ("address_declaration", "full_name", "ok"),
+    ("address_declaration", "full_name", "मुझे नहीं पता"),      # "I don't know", other word order
+    ("address_declaration", "full_name", "हाँ जी"),
+    ("address_declaration", "full_name", "ಏನು?"),               # "what?"
+    ("address_declaration", "address", "ಮತ್ತೆ ಹೇಳಿ"),           # "say it again"
+    ("address_declaration", "residing_since", "I don't remember"),
+    ("address_declaration", "age", "not sure"),
+    ("govt_application", "phone", "I don't have one"),           # was stored as phone "1"
+])
+def test_non_answers_are_never_stored(doc, key, said):
+    # unclear speech must not become a value: the field stays empty and the question can be asked again
+    r = extract(doc, "en", said, mode="answer", focus_field=key)
+    assert not r["fields"][key]["value"]
+    assert key in r["missing_required"] or key not in required_keys(doc)
+
+
+@pytest.mark.parametrize("said", ["Ravi", "No. 12 MG Road", "Sorry Ravi"])
+def test_real_short_answers_are_not_taken_for_non_answers(said):
+    assert extract("address_declaration", "en", said, mode="answer", focus_field="address")["fields"]["address"]["value"]
+
+
+@pytest.mark.parametrize("doc,lang,said,key,value", [
+    ("address_declaration", "en", "the name should be Ravi Kumar K", "full_name", "Ravi Kumar K"),
+    ("govt_application", "en", "no the phone is nine eight seven six five four three two one one", "phone", "9876543211"),
+    ("address_declaration", "en", "my father's name is Mohan Rao", "father_or_spouse_name", "Mohan Rao"),
+    ("address_declaration", "kn", "ಹೆಸರು ರವಿ ಕುಮಾರ್ ಎಂದು ಬದಲಾಯಿಸಿ", "full_name", "ರವಿ ಕುಮಾರ್"),
+])
+def test_read_back_corrections_in_everyday_words(doc, lang, said, key, value):
+    fields = {"full_name": {"value": "Ravi"}, "phone": {"value": "9876543210"}}
+    r = extract(doc, lang, said, mode="correction", fields={k: v for k, v in fields.items() if k in required_keys(doc)})
+    assert r["updated_keys"] == [key] and r["fields"][key]["value"] == value
+
+
+def test_correction_of_the_father_never_changes_the_citizens_name():
+    r = extract("address_declaration", "hi", "मेरे पिता जी का नाम मोहन राव है", mode="correction",
+                fields={"full_name": {"value": "रवि"}})
+    assert r["fields"]["full_name"]["value"] == "रवि"
+
+
+def test_house_number_is_not_taken_for_a_phone_correction():
+    r = extract("govt_application", "hi", "पता मकान नंबर 12 कर दीजिए", mode="correction",
+                fields={"phone": {"value": "9876543210"}})
+    assert r["fields"]["phone"]["value"] == "9876543210" and r["updated_keys"] == ["address"]
+
+
 def test_pin_code_note_and_identical_names_issue():
     res = sample_story("name_mismatch", "hi")
     assert any("PIN" in n for n in res["fields"]["address"]["notes"])  # soft warning, not a blocker

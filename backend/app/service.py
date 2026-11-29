@@ -358,11 +358,29 @@ def _demo_answer(doc_type: str, focus: str, text: str, existing: dict[str, Optio
     return out
 
 
+# How people name a field when correcting it, besides its label ("the name should be ...", "the phone is ...").
+# No bare "number" / "नंबर" (it would catch "house number"). The bare word for "name" is used only when the
+# sentence is not about the father / husband, so "my father's name is X" never changes the citizen's own name.
+_CORRECTION_ALIASES = {
+    "full_name": ["name", "my name", "the name", "नाम", "मेरा नाम", "ಹೆಸರು", "ನನ್ನ ಹೆಸರು"],
+    "father_or_spouse_name": ["father's name", "father name", "husband's name", "husband name", "पिता का नाम",
+                              "पति का नाम", "ತಂದೆಯ ಹೆಸರು", "ಗಂಡನ ಹೆಸರು", "ಪತಿಯ ಹೆಸರು"],
+    "phone": ["phone", "phone number", "mobile", "mobile no", "contact number", "फ़ोन नंबर", "फोन नंबर", "मोबाइल",
+              "ಫೋನ್ ನಂಬರ್", "ಮೊಬೈಲ್", "ಮೊಬೈಲ್ ನಂಬರ್"],
+}
+_NOT_OWN_NAME = re.compile(r"father|husband|पिता|पति|ತಂದೆ|ಗಂಡ|ಪತಿ", re.I)
+
+
 def _demo_correction(doc_type: str, text: str, existing: dict[str, Optional[str]]) -> list[dict]:
     """Read-back correction without a known field: "change the address to X", "पता X कर दीजिए",
     "ವಿಳಾಸವನ್ನು X ಎಂದು ಬದಲಾಯಿಸಿ". The field is found by its label in any of the three languages."""
-    labels = sorted(((lbl, k) for k in doc_keys(doc_type) for lbl in FIELDS[k]["label"].values()),
-                    key=lambda t: -len(t[0]))
+    keys = doc_keys(doc_type)
+    names = [(lbl, k) for k in keys for lbl in FIELDS[k]["label"].values()]
+    for k, aliases in _CORRECTION_ALIASES.items():
+        if k in keys:
+            names += [(a, k) for a in aliases
+                      if not (k == "full_name" and _NOT_OWN_NAME.search(text))]
+    labels = sorted(names, key=lambda t: -len(t[0]))
     for lbl, k in labels:
         core = re.escape(lbl.split(" (")[0])
         for pat in (rf"\bchange\s+(?:the\s+|my\s+)?{core}\s+(?:to|as)\s+(?P<v>.+)",
@@ -467,7 +485,9 @@ def extract(req: ExtractRequest) -> FieldsResponse:
             lang, switched = new, True  # type: ignore[assignment]
 
     skipped = req.mode == "answer" and detect.is_skip(req.utterance)
-    if skipped:  # "skip" / "not applicable": never write the word itself into the field
+    # "what?", "please repeat", "hmm": not an answer. Nothing is written; the question is asked again.
+    unanswered = req.mode == "answer" and detect.is_non_answer(req.utterance)
+    if skipped or unanswered:  # never write the words themselves into the field
         found = []
     elif llm.available():
         try:

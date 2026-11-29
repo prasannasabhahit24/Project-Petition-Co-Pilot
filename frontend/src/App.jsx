@@ -49,7 +49,9 @@ export default function App() {
   const langDetectedRef = useRef(false) // after the first detection, the document language never changes by itself
   const [langConfirm, setLangConfirm] = useState(null) // language the citizen switched to, pending doc-language choice
   const langConfirmRef = useRef(null) // same, for the voice loop
+  const langVoiceAskedRef = useRef(null) // the switch whose document-language question was already asked by voice
   const pendingStoryRef = useRef(null) // story waiting for the document type to be chosen
+  const confirmingRef = useRef(false) // the read-back is being confirmed: a second "yes" is ignored
   const storyBusyRef = useRef(false) // the story is being read now: a second submission is ignored
 
   // case data
@@ -271,13 +273,13 @@ export default function App() {
    *  then continues in it), or {repeat: messageKey} when it must be said again. Never passes on wrong-language
    *  text: the browser returns Kannada heard by an English recogniser as confident English words. */
   async function checkSpokenLang(r, token) {
-    if (!r.audio || !voiceCheck()) return r
+    if (!voiceCheck() || !(r.audio || (r.text || '').trim())) return r
     // the recogniser reports its BCP-47 tag ("kn-IN"); the API speaks the app's language keys ("kn")
     const recLang = Object.keys(cfg.speech_lang).find((k) => cfg.speech_lang[k] === r.lang) || String(r.lang).slice(0, 2)
     let v
     try {
       v = await getJSON('/voice/language', {
-        audio_b64: await speech.blobToBase64(r.audio), recognizer_language: recLang, transcript: r.text || '',
+        audio_b64: r.audio ? await speech.blobToBase64(r.audio) : '', recognizer_language: recLang, transcript: r.text || '',
         stt_confidence: r.confidence ?? null, preferred_language: preferredLang(),
       })
     } catch { return r } // the check is best effort: without it the recogniser's text is used as before
@@ -293,7 +295,9 @@ export default function App() {
     }
     // another supported language was spoken: follow the citizen, and transcribe the same recording again in it
     switchLang(v.language, true)
-    setLangNote(`Voice: ${cfg.langs[v.language]} detected (${Math.round(v.confidence * 100)}%), continuing in ${cfg.langs[v.language]}`)
+    setLangNote(v.reason === 'audio' && v.confidence
+      ? `Voice: ${cfg.langs[v.language]} detected (${Math.round(v.confidence * 100)}%), continuing in ${cfg.langs[v.language]}`
+      : `${cfg.langs[v.language]} recognised from the words, continuing in ${cfg.langs[v.language]}`)
     setHeard('')
     const again = await speech.transcribeAudio(r.audio, cfg.speech_lang[v.language], { onInterim: setHeard })
     if (token != null && token !== runRef.current) return null
@@ -370,6 +374,7 @@ export default function App() {
     storyBusyRef.current = true
     cancelRun()
     processedRef.current = text
+    setRepeatMsg('') // a "please say it again" from before is answered
     setBusy('Understanding what the citizen said…')
     setNotice('')
     try {
@@ -458,7 +463,7 @@ export default function App() {
           break
         }
         let again = 'repeat'
-        if (r.audio && (r.text || r.error === 'no-speech')) { // which language was it? (the browser cannot tell)
+        if ((r.audio && r.error === 'no-speech') || r.text) { // which language was it? (the browser cannot tell)
           const before = curRef.current.lang
           setQStatus('checking')
           const c = await checkSpokenLang(r, token)
@@ -492,7 +497,7 @@ export default function App() {
     setQStatus('listening')
     let r = await hear(null, { onInterim: setHeard, capture: voiceCheck() }, false)
     let again = 'repeat'
-    if (r.audio && (r.text || r.error === 'no-speech')) {
+    if ((r.audio && r.error === 'no-speech') || r.text) {
       setQStatus('checking')
       const c = await checkSpokenLang(r, null)
       if (c && c.repeat) { again = c.repeat; r = {} } else if (c) r = c
@@ -530,7 +535,12 @@ export default function App() {
     while (token === runRef.current) {
       const q = r.next_question
       if (!q) break
-      if (langConfirmRef.current) { // the citizen switched language: settle the document language by voice first
+      if (langConfirmRef.current && langVoiceAskedRef.current !== langConfirmRef.current) {
+        // the citizen switched language: ask once (by voice) whether the document should switch too. The card shows
+        // this question while it listens, so an answer is never taken for the field question. If there is no
+        // clear yes / no, the banner buttons stay for the writer and the questions go on; it is not asked again.
+        langVoiceAskedRef.current = langConfirmRef.current
+        setQuestion({ key: '_doc_lang', text: cfg.messages.doc_lang_switch[langConfirmRef.current], label: 'Document language', choice: true })
         await askLangByVoice(token)
         if (token !== runRef.current) return
       }
@@ -642,7 +652,7 @@ export default function App() {
     const done = processedRef.current
     const freshOf = (t) => (done && t.startsWith(done) ? t.slice(done.length) : (done ? '' : t))
     const audio = await c.audio()
-    if (audio && voiceCheck()) { // which language was it? Never use wrong-language text
+    if (voiceCheck() && (audio || freshOf(text).trim())) { // which language was it? Never use wrong-language text
       const fresh = freshOf(text)
       setBusy('Checking the language…')
       const res = await checkSpokenLang({ text: fresh.trim(), confidence: micConfRef.current, lang: c.lang, audio }, null)
@@ -713,7 +723,7 @@ export default function App() {
   /** Listen during read-back; the reply is language-checked unless it is a plain yes / no. */
   async function listenChecked(token) {
     const r = await hear(token, { onInterim: setHeard, capture: voiceCheck() }, false)
-    if (token !== runRef.current || !r.audio) return r
+    if (token !== runRef.current || !r.text) return r
     const verdict = r.text && speech.classify(r.text, Object.values(cfg.yes_words).flat(), Object.values(cfg.no_words).flat())
     if (verdict) return r // "yes" / "haan" / "ಹೌದು" are recognised in any language
     const c = await checkSpokenLang(r, token)
@@ -790,6 +800,8 @@ export default function App() {
   }
 
   async function confirmAll() {
+    if (confirmingRef.current) return
+    confirmingRef.current = true
     cancelRun()
     const f = confirmedFields()
     setF(f)
@@ -799,7 +811,7 @@ export default function App() {
       setReviewed(false)
       setPdf(null)
       setStage('review')
-    } catch (e) { setNotice(e.message) } finally { setBusy('') }
+    } catch (e) { setNotice(e.message) } finally { setBusy(''); confirmingRef.current = false }
   }
 
   async function changeDocLang(l) {
@@ -883,6 +895,7 @@ export default function App() {
     setQuestion(null); setReadback(null); setDocFields({}); setDocNotes({}); setPreview(''); setPdf(null)
     setReviewed(false); setNotice(''); setVoiceNote(''); setDraft(null)
     setLangDetected(false); langDetectedRef.current = false; setLangConfirm(null); langConfirmRef.current = null; pendingStoryRef.current = null
+    langVoiceAskedRef.current = null
     setLangIssues({}); setAllowMixed(false); setLangNote(''); micRetryRef.current = 0
     setStage('setup')
   }
@@ -1084,6 +1097,7 @@ export default function App() {
                       placeholder={micOn ? 'Listening… speak now' : 'Press the microphone and speak, or type / paste here. You can fix any word before the fields are filled.'}
                       onChange={(e) => setStory(e.target.value)} />
                     {interim && <div className="interim" lang={L}>{interim}…</div>}
+                    {repeatMsg && !question && <div className="repeat" lang={L} data-testid="story-repeat">{repeatMsg}</div>}
                     {micOn && !interim && <div className="hint" data-testid="mic-status">🎙 Listening: speak now. It stops by itself after a short pause, or press “Stop and fill fields”.</div>}
                     <div className="row">
                       <button className={`mic ${micOn ? 'on' : ''}`} onClick={micOn ? stopMicAndProcess : startMic} aria-pressed={micOn} data-testid="mic">
@@ -1116,13 +1130,13 @@ export default function App() {
                   {question && (
                     <div className="card ask" data-testid="question">
                       <div className="chead">
-                        <h2>{question.choice ? 'Which document?' : `Question ${followups} of up to ${cfg.rules.max_followups}`}</h2>
+                        <h2>{question.key === '_doc_lang' ? 'Document language' : question.choice ? 'Which document?' : `Question ${followups} of up to ${cfg.rules.max_followups}`}</h2>
                         {ttsSupportedBtn(() => [question.ack, question.text].filter(Boolean).join(' '), 'question-speak')}
                         <span className={`pill ${qStatus}`}>{qStatus === 'speaking' ? '🔊 Asking' : qStatus === 'listening' ? '🎙 Listening' : qStatus === 'checking' ? '🌐 Checking the language' : qStatus === 'typing' ? '⌨ Type the answer' : ''}</span>
                       </div>
                       {question.ack && <div className="ack" lang={L} data-testid="ack">{question.ack}</div>}
                       <div className="bigq" lang={L}>{question.text}</div>
-                      {question.choice && (
+                      {question.key === '_doc_type' && (
                         <div className="row">
                           {Object.entries(cfg.doc_types).map(([k, d]) => (
                             <button key={k} className="btn" lang={L} onClick={() => pickDocType(k)} data-testid={`choose-${k}`}>{d.title[L]}</button>

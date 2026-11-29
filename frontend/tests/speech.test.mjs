@@ -17,6 +17,12 @@ class FakeRecognition {
   }
   fail(error) { this.onerror({ error }); setTimeout(() => this.onend && this.onend(), 1) }
 }
+class FakeRecorder { // MediaRecorder: records "something" while running
+  constructor() { this.state = 'inactive'; this.mimeType = 'audio/webm' }
+  start() { this.state = 'recording' }
+  stop() { this.state = 'inactive'; this.ondataavailable({ data: { size: 3 } }); this.onstop && this.onstop() }
+}
+FakeRecorder.isTypeSupported = () => true
 const spoken = []
 let micAnswer = () => new Promise(() => {}) // getUserMedia: by default a permission prompt nobody answers
 globalThis.window = {
@@ -26,7 +32,7 @@ globalThis.window = {
     speak: (u) => { spoken.push(u); setTimeout(() => u.onend && u.onend(), 1) },
     cancel: () => {},
   },
-  MediaRecorder: Object.assign(function () {}, { isTypeSupported: () => true }),
+  MediaRecorder: FakeRecorder,
 }
 Object.defineProperty(globalThis, 'navigator', {
   value: { userAgent: 'test', mediaDevices: { getUserMedia: () => micAnswer() } }, configurable: true,
@@ -67,6 +73,20 @@ test('"Type instead" while the recording is starting stops listening at once', a
   assert.equal(r.error, 'aborted')
   assert.ok(Date.now() - t0 < 500, 'cancelled immediately, not after the capture timeout')
   assert.deepEqual(log, []) // the recogniser never started
+})
+
+test('the story microphone still gets its recording when the permission prompt takes longer than 4 s', async () => {
+  // first visit: the citizen needs a few seconds to click "Allow". The story must still be language-checked.
+  micAnswer = () => new Promise((r) => setTimeout(() => r({ getTracks: () => [{ stop() {} }] }), 4500))
+  try {
+    const c = speech.createContinuous('en-IN', { capture: true, onText: () => {}, onInterim: () => {}, onError: () => {}, onEnd: () => {} })
+    c.start()
+    assert.deepEqual(log, ['start:en-IN:cont']) // recognition starts at once, without waiting for the recording
+    await tick(4700)
+    c.stop()
+    const audio = await c.audio()
+    assert.ok(audio, 'the recording arrived after 4.5 s and is kept for the language check')
+  } finally { micAnswer = () => new Promise(() => {}) }
 })
 
 test('recognition errors are reported, never thrown', async () => {
