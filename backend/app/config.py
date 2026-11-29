@@ -30,3 +30,9 @@ STT_MIN_CONFIDENCE = float(os.getenv("STT_MIN_CONFIDENCE", "0.6"))
 STT_LOW_CONFIDENCE = float(os.getenv("STT_LOW_CONFIDENCE", "0.75"))
 
 PDF_FOOTER_NOTE = _bool("PDF_FOOTER_NOTE", True)
+
+# Browsers reach the API through the same origin (nginx in Docker, the Vite proxy in development), so CORS is
+# only needed if another site calls the API directly. Comma-separated origins; "*" allows any (not recommended
+# for public hosting). Default: the two local development origins.
+CORS_ORIGINS = [o.strip() for o in (os.getenv("CORS_ORIGINS", "") or "http://localhost:5173,http://localhost:3000")
+                .split(",") if o.strip()]

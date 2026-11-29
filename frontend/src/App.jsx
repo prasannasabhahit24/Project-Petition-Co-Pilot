@@ -37,6 +37,7 @@ export default function App() {
   const [langDetected, setLangDetected] = useState(false)
   const langDetectedRef = useRef(false) // after the first detection, the document language never changes by itself
   const [langConfirm, setLangConfirm] = useState(null) // language the citizen switched to, pending doc-language choice
+  const langConfirmRef = useRef(null) // same, for the voice loop
   const pendingStoryRef = useRef(null) // story waiting for the document type to be chosen
 
   // case data
@@ -145,13 +146,30 @@ export default function App() {
     langDetectedRef.current = true
     if (curRef.current.docLang === l || !docLangFollowsRef.current) return
     if (silent && first) setCur({ docLang: l })
-    else setLangConfirm(l) // switched mid-conversation: confirm which language the document should be in
+    else { langConfirmRef.current = l; setLangConfirm(l) } // switched mid-conversation: ask about the document language
   }
 
   function answerLangConfirm(useNew) {
-    if (useNew && langConfirm) setCur({ docLang: langConfirm })
+    const l = langConfirmRef.current
+    if (useNew && l) setCur({ docLang: l })
     docLangFollowsRef.current = false // decided: stop following
+    langConfirmRef.current = null
     setLangConfirm(null)
+  }
+
+  /** Voice-first: ask "should the document also be in <language>?" aloud and take a spoken yes / no.
+   *  If the answer is unclear, the on-screen buttons stay for the writer and the conversation goes on. */
+  async function askLangByVoice(token) {
+    const l = langConfirmRef.current
+    if (!l || !speech.speechSupported) return
+    setQStatus('speaking')
+    noteVoice(await speech.speak(cfg.messages.doc_lang_switch[l], cfg.speech_lang[l]))
+    if (token !== runRef.current) return
+    setQStatus('listening')
+    const r = await speech.listenOnce(cfg.speech_lang[l], { onInterim: setHeard })
+    if (token !== runRef.current || !r.text) return
+    const verdict = speech.classify(r.text, Object.values(cfg.yes_words).flat(), Object.values(cfg.no_words).flat())
+    if (verdict) answerLangConfirm(verdict === 'yes')
   }
 
   // ------------------------------------------------------------------ extraction + dialogue
@@ -318,6 +336,23 @@ export default function App() {
     return new Promise((resolve) => setTypeBox({ value: lastText, resolve }))
   }
 
+  /** Voice-first fallback: the type box is showing, but the citizen can still answer by voice. */
+  async function listenAgain() {
+    const tb = typeBox
+    if (!tb) return
+    setRepeatMsg('')
+    setHeard('')
+    setQStatus('listening')
+    const r = await speech.listenOnce(sl(), { onInterim: setHeard })
+    if (r.text && (r.confidence == null || r.confidence >= cfg.rules.stt_min_confidence)) {
+      tb.resolve({ text: r.text, conf: r.confidence })
+      return
+    }
+    setQStatus('typing')
+    setRepeatMsg(msg('repeat'))
+    if (r.text) setTypeBox({ ...tb, value: r.text }) // unsure: show what was heard so it can be fixed
+  }
+
   /** "Type instead" / "Skip" pressed while the question is being asked or listened to. */
   function interrupt(kind) {
     if (typeBox) { if (kind === 'skip') typeBox.resolve({ skip: true }); return }
@@ -341,6 +376,10 @@ export default function App() {
     while (token === runRef.current) {
       const q = r.next_question
       if (!q) break
+      if (langConfirmRef.current) { // the citizen switched language: settle the document language by voice first
+        await askLangByVoice(token)
+        if (token !== runRef.current) return
+      }
       tries[q.key] = (tries[q.key] || 0) + 1
       followRef.current += 1
       setFollowups(followRef.current)
@@ -430,6 +469,7 @@ export default function App() {
         setNotice(e === 'not-allowed' ? 'The microphone is blocked. Allow it in the browser address bar.' : `Speech recognition stopped (${e}). You can type instead.`)
       },
       onEnd: () => { setMicOn(false); setInterim('') },
+      onSilence: () => stopMicAndProcess(), // the citizen paused after speaking: they are done
     })
     contRef.current = c
     setMicOn(true)
@@ -437,7 +477,10 @@ export default function App() {
   }
 
   async function stopMicAndProcess() {
-    if (contRef.current) contRef.current.stop()
+    const c = contRef.current
+    if (!c) return // already stopped (silence and the button can both end it)
+    contRef.current = null
+    c.stop()
     setMicOn(false)
     setInterim('')
     await new Promise((r) => setTimeout(r, 700)) // let the last final result arrive
@@ -631,9 +674,11 @@ export default function App() {
     setCur({ lang, docType: setup.docType === 'auto' ? null : setup.docType, docLang: setup.docLang === 'auto' ? lang : setup.docLang })
     setLangDetected(false)
     langDetectedRef.current = false
+    langConfirmRef.current = null
     setLangConfirm(null)
     setStage('capture')
     setNotice('')
+    if (speech.speechSupported) startMic() // voice-first: the citizen just starts talking
   }
 
   function newCase() {
@@ -646,7 +691,7 @@ export default function App() {
     askedRef.current = []; followRef.current = 0; setFollowups(0)
     setQuestion(null); setReadback(null); setDocFields({}); setDocNotes({}); setPreview(''); setPdf(null)
     setReviewed(false); setNotice(''); setVoiceNote(''); setDraft(null)
-    setLangDetected(false); langDetectedRef.current = false; setLangConfirm(null); pendingStoryRef.current = null
+    setLangDetected(false); langDetectedRef.current = false; setLangConfirm(null); langConfirmRef.current = null; pendingStoryRef.current = null
     setLangIssues({}); setAllowMixed(false)
     setStage('setup')
   }
@@ -836,6 +881,7 @@ export default function App() {
                             onChange={(e) => setTypeBox({ ...typeBox, value: e.target.value })}
                             onKeyDown={(e) => { if (e.key === 'Enter' && typeBox.value.trim()) typeBox.resolve({ text: typeBox.value.trim(), conf: null }) }} />
                           <button className="btn primary" disabled={!typeBox.value.trim()} onClick={() => typeBox.resolve({ text: typeBox.value.trim(), conf: null })} data-testid="answer-use">Use this answer</button>
+                          <button className="btn" onClick={listenAgain} disabled={qStatus === 'listening'} data-testid="answer-listen">🎙 Listen again</button>
                           <button className="btn ghost" onClick={() => typeBox.resolve({ skip: true })} data-testid="answer-skip">Skip / not applicable</button>
                         </div>
                       ) : (

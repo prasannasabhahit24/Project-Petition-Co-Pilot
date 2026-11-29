@@ -20,14 +20,24 @@ docker compose up --build
 
 Open **http://localhost:3000** in **Chrome or Edge**. These browsers are needed for speech recognition; `localhost` counts as a secure origin, so the microphone works.
 
-That is all. With no configuration the app starts in **demo mode** (see below). To switch on full AI extraction and translation:
+That is all: **no `.env` file and no API key are needed.** With no configuration the app runs in **local mode** (see "Demo mode vs live mode" below) and never contacts OpenAI. `GET /api/health` reports `"openai_key": "not set (local mode, no API key needed)"`.
+
+Optional: to change a setting or switch on AI extraction and translation, copy the template and edit it. Every variable is listed in `.env.example` with a safe default:
 
 ```bash
-cp .env.example .env      # then put your key in OPENAI_API_KEY=
+cp .env.example .env      # optional; e.g. FRONTEND_PORT=8080, or OPENAI_API_KEY=<your key>
 docker compose up --build
 ```
 
 `.env` is git-ignored. Never commit it.
+
+### Hosting it publicly
+
+* Only the web container is published (`FRONTEND_PORT`, default 3000). nginx serves the app and proxies `/api` to the backend container, so the browser talks to a single origin; the backend port is not exposed.
+* Put it behind **HTTPS** (a TLS-terminating reverse proxy or your platform's HTTPS). Browsers allow the microphone only on `https://` or `localhost`.
+* The backend runs as an unprivileged user; nginx sends security headers (CSP, `nosniff`, frame and permissions policies) and limits request size.
+* `CORS_ORIGINS` only matters if another site calls the API directly; the app itself does not need it. Avoid `*`.
+* The app stores no case data or audio on the server; a case lives in the citizen's browser.
 
 ### Without Docker (development)
 

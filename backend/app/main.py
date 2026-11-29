@@ -15,7 +15,8 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("petition")
 
 app = FastAPI(title="Petition Co-Pilot API", version="1.0.0")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_methods=["GET", "POST"],
+                   allow_headers=["Content-Type"], expose_headers=["X-Document-Id", "Content-Disposition"])
 
 
 @app.get("/")
@@ -41,7 +42,9 @@ def _mode() -> str:
 
 @app.get("/api/health")
 def health(deep: bool = False):
-    out = {"status": "ok", "mode": _mode(), "model": config.OPENAI_MODEL if llm.available() else None}
+    out = {"status": "ok", "mode": _mode(), "model": config.OPENAI_MODEL if llm.available() else None,
+           # never the key itself: only whether one is configured
+           "openai_key": "set" if config.OPENAI_API_KEY else "not set (local mode, no API key needed)"}
     if deep:
         if not llm.available():
             out["llm_check"] = "skipped: OPENAI_API_KEY not set (demo mode)"

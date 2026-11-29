@@ -15,6 +15,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 COPY tests ./tests
 
-ENV PYTHONUNBUFFERED=1
+# Run as an unprivileged user (public hosting). No API key is needed: without OPENAI_API_KEY the app runs locally.
+RUN useradd --create-home --uid 10001 app && chown -R app /srv
+USER app
+
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 EXPOSE 8000
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Only nginx (the frontend container) talks to this port; it is not published by docker-compose.yml.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]

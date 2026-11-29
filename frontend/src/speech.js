@@ -55,14 +55,23 @@ export function listenOnce(lang, { onInterim, timeoutMs = 12000 } = {}) {
   })
 }
 
-/** Continuous listening for the citizen's story. Restarts itself when the browser ends a session. */
-export function createContinuous(lang, { onText, onInterim, onError, onEnd }) {
+/** Continuous listening for the citizen's story. Restarts itself when the browser ends a session.
+ *  Voice-first: once something has been said, `silenceMs` of quiet calls onSilence (the citizen has finished),
+ *  so nobody has to press "stop". */
+export function createContinuous(lang, { onText, onInterim, onError, onEnd, onSilence, silenceMs = 3000 }) {
   if (!SR) return null
   let rec = null
   let wanted = false
+  let heard = false
+  let quiet = null
+  const armSilence = () => {
+    clearTimeout(quiet)
+    if (heard && onSilence) quiet = setTimeout(() => { if (wanted) onSilence() }, silenceMs)
+  }
   const start = () => {
     stopListening()
     wanted = true
+    heard = false
     rec = new SR()
     rec.lang = lang
     rec.continuous = true
@@ -71,10 +80,13 @@ export function createContinuous(lang, { onText, onInterim, onError, onEnd }) {
       let interim = ''
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const r = e.results[i]
-        if (r.isFinal) onText(r[0].transcript.trim(), normConf(r[0].confidence))
-        else interim += r[0].transcript
+        if (r.isFinal) {
+          const t = r[0].transcript.trim()
+          if (t) { heard = true; onText(t, normConf(r[0].confidence)) }
+        } else interim += r[0].transcript
       }
       onInterim(interim)
+      armSilence() // any sound (interim or final) restarts the quiet timer
     }
     rec.onerror = (e) => {
       if (e.error === 'no-speech' || e.error === 'aborted') return
@@ -90,6 +102,7 @@ export function createContinuous(lang, { onText, onInterim, onError, onEnd }) {
   }
   const stop = () => {
     wanted = false
+    clearTimeout(quiet)
     try { rec && rec.stop() } catch { /* ignore */ }
   }
   return { start, stop }

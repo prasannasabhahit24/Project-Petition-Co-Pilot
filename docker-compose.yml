@@ -1,5 +1,6 @@
 # Petition Co-Pilot: `docker compose up --build` then open http://localhost:3000
-# Works with no configuration and no API key (local mode). OPENAI_API_KEY in .env is optional (live AI extraction).
+# Works with no .env file and no API key (local mode). Every variable below has a safe default; copy
+# .env.example to .env only to change one. OPENAI_API_KEY is optional (adds live AI extraction).
 services:
   backend:
     build: ./backend
@@ -8,9 +9,15 @@ services:
       USE_OPENAI: ${USE_OPENAI:-1}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
       OPENAI_FALLBACK_MODELS: ${OPENAI_FALLBACK_MODELS:-gpt-6-luna,gpt-5.4-mini}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
       LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-25}
       MAX_FOLLOWUPS: ${MAX_FOLLOWUPS:-10}
+      LOW_CONFIDENCE_THRESHOLD: ${LOW_CONFIDENCE_THRESHOLD:-0.85}
+      STT_MIN_CONFIDENCE: ${STT_MIN_CONFIDENCE:-0.6}
+      STT_LOW_CONFIDENCE: ${STT_LOW_CONFIDENCE:-0.75}
       PDF_FOOTER_NOTE: ${PDF_FOOTER_NOTE:-1}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://localhost:3000}
+    # no "ports:": the backend is reachable only through the frontend's /api proxy
     healthcheck:
       test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')" ]
       interval: 5s
@@ -21,8 +28,13 @@ services:
   frontend:
     build: ./frontend
     ports:
-      - "3000:80"
+      - "${FRONTEND_PORT:-3000}:80"
     depends_on:
       backend:
         condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/" ]
+      interval: 10s
+      timeout: 3s
+      retries: 6
     restart: unless-stopped
