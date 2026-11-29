@@ -5,9 +5,22 @@ import { FieldCard, Stepper } from './components.jsx'
 
 const today = () => new Date().toISOString().slice(0, 10)
 const DRAFT_KEY = 'petition-copilot-draft'
+// 'auto' = detect from what the citizen says. The writer can still pick a fixed value.
 const defaultSetup = {
-  docType: 'name_mismatch', spoken: 'kn', docLang: 'kn',
+  docType: 'auto', spoken: 'auto', docLang: 'auto',
   office: 'tahsildar', officeOther: '', place: '', consent: false,
+}
+const LANG_KEYS = ['en', 'hi', 'kn']
+
+// Browser speech recognition cannot detect the language by itself, so in auto mode it starts in the device's
+// language when that is one of ours; the text is then detected and the recogniser follows the citizen.
+function guessLang() {
+  const prefs = (typeof navigator !== 'undefined' && (navigator.languages || [navigator.language])) || []
+  for (const p of prefs) {
+    const short = (p || '').slice(0, 2).toLowerCase()
+    if (LANG_KEYS.includes(short)) return short
+  }
+  return 'en'
 }
 
 export default function App() {
@@ -15,6 +28,16 @@ export default function App() {
   const [fatal, setFatal] = useState('')
   const [stage, setStage] = useState('setup') // setup | capture | readback | review
   const [setup, setSetup] = useState(defaultSetup)
+
+  // what is in effect right now (async voice loops read the ref, render reads the state)
+  const curRef = useRef({ lang: 'en', docType: null, docLang: 'en' })
+  const [cur, setCurState] = useState(curRef.current)
+  const setCur = (patch) => { curRef.current = { ...curRef.current, ...patch }; setCurState(curRef.current) }
+  const docLangFollowsRef = useRef(true) // document language follows the spoken language until someone picks one
+  const [langDetected, setLangDetected] = useState(false)
+  const langDetectedRef = useRef(false) // after the first detection, the document language never changes by itself
+  const [langConfirm, setLangConfirm] = useState(null) // language the citizen switched to, pending doc-language choice
+  const pendingStoryRef = useRef(null) // story waiting for the document type to be chosen
 
   // case data
   const [fields, setFields] = useState({})
@@ -36,6 +59,7 @@ export default function App() {
   const [repeatMsg, setRepeatMsg] = useState('')
   const [typeBox, setTypeBox] = useState(null) // { value, resolve }
   const runRef = useRef(0) // cancels running voice loops
+  const interruptRef = useRef(null) // 'type' | 'skip': pressed while a question is being asked / listened to
 
   // read-back / review
   const [readback, setReadback] = useState(null)
@@ -45,6 +69,8 @@ export default function App() {
   const [date, setDate] = useState(today())
   const [preview, setPreview] = useState('')
   const [reviewed, setReviewed] = useState(false)
+  const [langIssues, setLangIssues] = useState({}) // values not in the document language (from the backend check)
+  const [allowMixed, setAllowMixed] = useState(false) // writer keeps them as written (e.g. an official name)
   const [pdf, setPdf] = useState(null)
 
   // status
@@ -68,21 +94,24 @@ export default function App() {
   // keep a local draft so a refresh or a dropped connection does not lose the case
   useEffect(() => {
     if (stage === 'capture' && Object.keys(fields).length) {
-      try { localStorage.setItem(DRAFT_KEY, JSON.stringify({ setup, fields, story })) } catch { /* private mode */ }
+      try {
+        localStorage.setItem(DRAFT_KEY, JSON.stringify({ setup, fields, story, cur, docLangFollows: docLangFollowsRef.current }))
+      } catch { /* private mode */ }
     }
-  }, [stage, fields, story, setup])
+  }, [stage, fields, story, setup, cur])
 
-  const spec = cfg && cfg.doc_types[setup.docType]
-  const speechLang = cfg ? cfg.speech_lang[setup.spoken] : 'en-IN'
-  const msg = (key) => (cfg ? cfg.messages[key][setup.spoken] : '')
+  const autoLang = setup.spoken === 'auto'
+  const spec = cfg && cur.docType ? cfg.doc_types[cur.docType] : null
+  const sl = () => (cfg ? cfg.speech_lang[curRef.current.lang] : 'en-IN')
+  const msg = (key) => (cfg ? cfg.messages[key][curRef.current.lang] : '')
   const required = spec ? spec.fields.filter((f) => f.required).map((f) => f.key) : []
   const missingNow = required.filter((k) => !(fields[k] && fields[k].value))
-  const base = () => ({ doc_type: setup.docType, language: setup.spoken })
+  const base = () => ({ doc_type: curRef.current.docType, language: curRef.current.lang })
 
   const setF = (next) => { fieldsRef.current = next; setFields(next) }
   const noteVoice = (r) => {
-    if (r && r.spoken === false && r.reason !== 'aborted') {
-      setVoiceNote(`No ${cfg.langs[setup.spoken]} voice is available in this browser, so prompts are shown as text only.`)
+    if (r && r.spoken === false && r.reason !== 'aborted' && !interruptRef.current) {
+      setVoiceNote(`No ${cfg.langs[curRef.current.lang]} voice is available in this browser, so prompts are shown as text only.`)
     }
   }
 
@@ -101,20 +130,59 @@ export default function App() {
     } else setNotice(e.message)
   }
 
-  // ------------------------------------------------------------------ extraction + dialogue
-  const callExtract = (utterance, mode, focus, stt, sampleId) => getJSON('/extract', {
-    ...base(), utterance, mode, focus_field: focus || null, fields: fieldsRef.current,
-    stt_confidence: stt ?? null, sample_id: sampleId || null,
-    asked_keys: askedRef.current, followups_done: followRef.current,
-  })
+  // ------------------------------------------------------------------ language
+  /** Continue in language l. silent = at the start (no need to ask about the document language). */
+  function switchLang(l, silent) {
+    if (!l || l === curRef.current.lang) return
+    const first = !langDetectedRef.current
+    setCur({ lang: l })
+    setLangDetected(true)
+    langDetectedRef.current = true
+    if (curRef.current.docLang === l || !docLangFollowsRef.current) return
+    if (silent && first) setCur({ docLang: l })
+    else setLangConfirm(l) // switched mid-conversation: confirm which language the document should be in
+  }
 
-  async function processStory(text, stt, sampleId) {
+  function answerLangConfirm(useNew) {
+    if (useNew && langConfirm) setCur({ docLang: langConfirm })
+    docLangFollowsRef.current = false // decided: stop following
+    setLangConfirm(null)
+  }
+
+  // ------------------------------------------------------------------ extraction + dialogue
+  const callExtract = async (utterance, mode, focus, stt, sampleId) => {
+    const res = await getJSON('/extract', {
+      ...base(), utterance, mode, focus_field: focus || null, fields: fieldsRef.current,
+      stt_confidence: stt ?? null, sample_id: sampleId || null,
+      asked_keys: askedRef.current, followups_done: followRef.current,
+      auto_language: autoLang,
+    })
+    if (res.language_switched) switchLang(res.language, false)
+    return res
+  }
+
+  async function processStory(text, stt, isSample) {
     if (!text.trim()) return
     cancelRun()
-    setBusy('Reading what the citizen said…')
+    setBusy('Understanding what the citizen said…')
     setNotice('')
     try {
-      const res = await callExtract(text, 'story', null, stt, sampleId)
+      const det = await getJSON('/detect', { text })
+      if (autoLang && det.language) switchLang(det.language, true)
+      if (det.doc_language_requested) { // "please write it in Hindi"
+        setCur({ docLang: det.doc_language_requested })
+        docLangFollowsRef.current = false
+      }
+      if (!curRef.current.docType && det.doc_type) setCur({ docType: det.doc_type })
+      if (!curRef.current.docType) {
+        setBusy('')
+        pendingStoryRef.current = { text, stt, isSample }
+        await askDocType()
+        return
+      }
+      setBusy('Reading what the citizen said…')
+      const sid = `${curRef.current.docType}:${curRef.current.lang}`
+      const res = await callExtract(text, 'story', null, stt, isSample && cfg.samples[sid] === text ? sid : null)
       setF(res.fields)
       if (res.notice) setNotice(res.notice)
       setBusy('')
@@ -122,18 +190,48 @@ export default function App() {
     } catch (e) { aiError(e) } finally { setBusy('') }
   }
 
+  async function askDocType() {
+    const token = ++runRef.current
+    const q = { key: '_doc_type', text: msg('which_doc'), label: 'Document', choice: true }
+    setQuestion(q)
+    const ans = await askOne(q, token)
+    if (token !== runRef.current) return
+    setTypeBox(null)
+    if (ans && !ans.skip) {
+      try {
+        const det = await getJSON('/detect', { text: ans.text, mode: 'doc_choice' })
+        if (det.doc_type) return pickDocType(det.doc_type)
+      } catch { /* fall through */ }
+    }
+    setQuestion(null)
+    setQStatus('')
+    setNotice('Choose the document type on the right to continue.')
+  }
+
+  function pickDocType(k) {
+    cancelRun()
+    setQuestion(null)
+    setNotice('')
+    setCur({ docType: k })
+    const p = pendingStoryRef.current
+    pendingStoryRef.current = null
+    if (p) processStory(p.text, p.stt, p.isSample)
+  }
+
   async function askOne(q, token) {
     setHeard('')
     setRepeatMsg('')
+    interruptRef.current = null
     setQStatus('speaking')
-    noteVoice(await speech.speak(q.text, speechLang))
+    noteVoice(await speech.speak([q.ack, q.text].filter(Boolean).join(' '), sl()))
     let lastText = ''
-    if (speech.speechSupported) {
+    if (speech.speechSupported && !interruptRef.current) {
       for (let attempt = 0; attempt < 2; attempt++) {
         if (token !== runRef.current) return null
         setQStatus('listening')
-        const r = await speech.listenOnce(speechLang, { onInterim: setHeard })
+        const r = await speech.listenOnce(sl(), { onInterim: setHeard })
         if (token !== runRef.current) return null
+        if (interruptRef.current) break
         if (r.error === 'not-allowed' || r.error === 'service-not-allowed') {
           setNotice('The microphone is blocked. Allow it in the browser address bar, or type the answer.')
           break
@@ -146,13 +244,23 @@ export default function App() {
         if (attempt === 0) {
           setRepeatMsg(msg('repeat'))
           setQStatus('speaking')
-          await speech.speak(msg('repeat'), speechLang)
+          await speech.speak(msg('repeat'), sl())
         }
       }
     }
+    if (token !== runRef.current) return null
+    if (interruptRef.current === 'skip') return { skip: true }
     setQStatus('typing')
-    setRepeatMsg(speech.speechSupported ? msg('repeat') : '')
+    setRepeatMsg(speech.speechSupported && !interruptRef.current ? msg('repeat') : '')
     return new Promise((resolve) => setTypeBox({ value: lastText, resolve }))
+  }
+
+  /** "Type instead" / "Skip" pressed while the question is being asked or listened to. */
+  function interrupt(kind) {
+    if (typeBox) { if (kind === 'skip') typeBox.resolve({ skip: true }); return }
+    interruptRef.current = kind
+    speech.cancelSpeech()
+    speech.stopListening()
   }
 
   async function runDialogue(first) {
@@ -170,11 +278,11 @@ export default function App() {
       setTypeBox(null)
       setBusy('Updating the fields…')
       try {
-        r = ans
-          ? await callExtract(ans.text, 'answer', q.key, ans.conf)
-          : await getJSON('/refresh', { ...base(), fields: fieldsRef.current, asked_keys: askedRef.current, followups_done: followRef.current })
+        if (ans && ans.skip) r = await callExtract('skip', 'answer', q.key) // never written into the field
+        else if (ans) r = await callExtract(ans.text, 'answer', q.key, ans.conf)
+        else r = await getJSON('/refresh', { ...base(), fields: fieldsRef.current, asked_keys: askedRef.current, followups_done: followRef.current })
         setF(r.fields)
-      } finally { setBusy('') }
+      } catch (e) { aiError(e); return } finally { setBusy('') }
     }
     if (token !== runRef.current) return
     setQuestion(null)
@@ -202,6 +310,7 @@ export default function App() {
   }
 
   async function refreshFields() {
+    if (!curRef.current.docType) return
     try {
       const res = await getJSON('/refresh', { ...base(), fields: fieldsRef.current, asked_keys: askedRef.current, followups_done: followRef.current })
       setF(res.fields)
@@ -221,8 +330,8 @@ export default function App() {
     if (!speech.speechSupported) { setNotice('Voice input needs Chrome or Edge. You can type or paste the citizen\'s words instead.'); return }
     cancelRun()
     setNotice('')
-    noteVoice(await speech.speak(msg('start_prompt'), speechLang))
-    const c = speech.createContinuous(speechLang, {
+    noteVoice(await speech.speak(msg('start_prompt'), sl()))
+    const c = speech.createContinuous(sl(), {
       onText: (t, conf) => {
         setStory((s) => (s + ' ' + t).trim())
         if (conf != null) storyConf.current = storyConf.current == null ? conf : Math.min(storyConf.current, conf)
@@ -247,11 +356,11 @@ export default function App() {
     await processStory(storyRef.current, storyConf.current)
   }
 
-  async function useSample() {
-    const sid = `${setup.docType}:${setup.spoken}`
-    const text = cfg.samples[sid]
+  async function useSample(doc) {
+    const d = doc || curRef.current.docType || 'govt_application'
+    const text = cfg.samples[`${d}:${curRef.current.lang}`]
     setStory(text)
-    await processStory(text, null, sid)
+    await processStory(text, null, true)
   }
 
   // ------------------------------------------------------------------ read-back and confirmation
@@ -264,7 +373,7 @@ export default function App() {
       const rb = await getJSON('/readback', { ...base(), fields: fieldsRef.current, only_keys: only || null })
       setReadback(rb)
       setRbStatus('speaking')
-      noteVoice(await speech.speak(rb.text, speechLang))
+      noteVoice(await speech.speak(rb.text, sl()))
       if (token !== runRef.current) return
       if (!speech.speechSupported) { setRbStatus(''); return }
       await listenForConfirmation(token, 0)
@@ -274,23 +383,24 @@ export default function App() {
   async function listenForConfirmation(token, tries) {
     setRbStatus('listening')
     setHeard('')
-    const r = await speech.listenOnce(speechLang, { onInterim: setHeard })
+    const r = await speech.listenOnce(sl(), { onInterim: setHeard })
     if (token !== runRef.current) return
     if (!r.text) {
       if (tries < 1 && r.error !== 'not-allowed') {
         setRepeatMsg(msg('repeat'))
         setRbStatus('speaking')
-        await speech.speak(msg('repeat'), speechLang)
+        await speech.speak(msg('repeat'), sl())
         return listenForConfirmation(token, tries + 1)
       }
       setRbStatus('')
       return
     }
-    const verdict = speech.classify(r.text, cfg.yes_words[setup.spoken], cfg.no_words[setup.spoken])
+    // accept yes / no in any of the languages: people often answer "haan" or "ok" whatever they spoke before
+    const verdict = speech.classify(r.text, Object.values(cfg.yes_words).flat(), Object.values(cfg.no_words).flat())
     if (verdict === 'yes') return confirmAll()
     if (verdict === 'no') {
       setRbStatus('speaking')
-      await speech.speak(msg('what_change'), speechLang)
+      await speech.speak(msg('what_change'), sl())
       return listenForCorrection(token)
     }
     return applyCorrection(r.text, r.confidence)
@@ -299,7 +409,7 @@ export default function App() {
   async function listenForCorrection(token) {
     if (token !== runRef.current) return
     setRbStatus('listening')
-    const r = await speech.listenOnce(speechLang, { onInterim: setHeard })
+    const r = await speech.listenOnce(sl(), { onInterim: setHeard })
     if (token !== runRef.current) return
     if (!r.text) { setRbStatus(''); return }
     return applyCorrection(r.text, r.confidence)
@@ -320,39 +430,67 @@ export default function App() {
     } catch (e) { aiError(e) } finally { setBusy('') }
   }
 
-  async function confirmAll() {
-    cancelRun()
+  /** Translate every value (fields, place, office) into the document language; the backend checks the result. */
+  async function finalizeInto(docLang, f) {
+    const c = curRef.current
+    const fin = await getJSON('/finalize', {
+      doc_type: c.docType, spoken_language: c.lang, doc_language: docLang, fields: f,
+      place: setup.place, office: setup.office, office_other: setup.officeOther,
+    })
+    if (fin.doc_fields && Object.keys(fin.doc_fields).length > 0) setDocFields(fin.doc_fields)
+    setSetup((s) => ({ ...s, place: fin.place ?? s.place, officeOther: fin.office_other ?? s.officeOther }))
+    setDocNotes(fin.notes || {})
+    setLangIssues(fin.language_issues || {})
+    setAllowMixed(false)
+    return fin
+  }
+
+  const confirmedFields = () => {
     const f = {}
     for (const [k, v] of Object.entries(fieldsRef.current)) f[k] = v.value ? { ...v, status: 'CONFIRMED' } : v
+    return f
+  }
+
+  async function confirmAll() {
+    cancelRun()
+    const f = confirmedFields()
     setF(f)
     setBusy('Preparing the document wording…')
     try {
-      const fin = await getJSON('/finalize', { doc_type: setup.docType, spoken_language: setup.spoken, doc_language: setup.docLang, fields: f })
-      setDocFields(fin.doc_fields)
-      setDocNotes(fin.notes || {})
+      await finalizeInto(curRef.current.docLang, f)
       setReviewed(false)
       setPdf(null)
       setStage('review')
-      speech.speak(msg('thanks'), speechLang) // fire and forget
+      speech.speak(msg('thanks'), sl()) // fire and forget
     } catch (e) { setNotice(e.message) } finally { setBusy('') }
+  }
+
+  async function changeDocLang(l) {
+    if (l === curRef.current.docLang) return
+    setCur({ docLang: l })
+    docLangFollowsRef.current = false
+    setBusy('Translating the document…')
+    try {
+      await finalizeInto(l, confirmedFields())
+    } catch { /* preview re-renders anyway */ } finally { setBusy('') }
   }
 
   // ------------------------------------------------------------------ review + PDF
   const docPayload = (approved) => ({
-    doc_type: setup.docType, doc_language: setup.docLang, office: setup.office, office_other: setup.officeOther,
+    doc_type: cur.docType, doc_language: cur.docLang, office: setup.office, office_other: setup.officeOther,
     place: setup.place, date, doc_fields: docFields,
     statuses: Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, v.status])),
-    citizen_confirmed: true, writer_approved: approved,
+    citizen_confirmed: true, writer_approved: approved, allow_mixed_language: allowMixed,
   })
 
   useEffect(() => {
     if (stage !== 'review') return undefined
     const t = setTimeout(() => {
-      getJSON('/preview', docPayload(false)).then((r) => setPreview(r.html)).catch(() => {})
+      getJSON('/preview', docPayload(false)).then((r) => { setPreview(r.html); setLangIssues(r.language_issues || {}) }).catch(() => {})
     }, 350)
     return () => clearTimeout(t)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stage, docFields, date, setup.place, setup.office, setup.officeOther, setup.docLang])
+  }, [stage, docFields, date, setup.place, setup.office, setup.officeOther, cur.docLang, cur.docType])
 
   async function generatePdf() {
     setBusy('Creating the PDF…')
@@ -366,6 +504,17 @@ export default function App() {
   }
 
   // ------------------------------------------------------------------ navigation
+  function startCase() {
+    const lang = setup.spoken === 'auto' ? guessLang() : setup.spoken
+    docLangFollowsRef.current = setup.docLang === 'auto'
+    setCur({ lang, docType: setup.docType === 'auto' ? null : setup.docType, docLang: setup.docLang === 'auto' ? lang : setup.docLang })
+    setLangDetected(false)
+    langDetectedRef.current = false
+    setLangConfirm(null)
+    setStage('capture')
+    setNotice('')
+  }
+
   function newCase() {
     cancelRun()
     if (contRef.current) contRef.current.stop()
@@ -376,11 +525,18 @@ export default function App() {
     askedRef.current = []; followRef.current = 0; setFollowups(0)
     setQuestion(null); setReadback(null); setDocFields({}); setDocNotes({}); setPreview(''); setPdf(null)
     setReviewed(false); setNotice(''); setVoiceNote(''); setDraft(null)
+    setLangDetected(false); langDetectedRef.current = false; setLangConfirm(null); pendingStoryRef.current = null
+    setLangIssues({}); setAllowMixed(false)
     setStage('setup')
   }
 
   function resumeDraft() {
-    setSetup(draft.setup); setF(draft.fields); setStory(draft.story || ''); setDraft(null); setStage('capture')
+    const s = { ...defaultSetup, ...draft.setup }
+    setSetup(s)
+    const lang = s.spoken === 'auto' ? guessLang() : s.spoken
+    setCur(draft.cur || { lang, docType: s.docType === 'auto' ? null : s.docType, docLang: s.docLang === 'auto' ? lang : s.docLang })
+    docLangFollowsRef.current = draft.docLangFollows ?? s.docLang === 'auto'
+    setF(draft.fields); setStory(draft.story || ''); setDraft(null); setStage('capture')
   }
 
   // ------------------------------------------------------------------ render
@@ -388,7 +544,9 @@ export default function App() {
   if (!cfg) return <div className="center">Loading…</div>
 
   const demo = cfg.mode === 'demo'
-  const fieldList = spec.fields
+  const fieldList = spec ? spec.fields : []
+  const L = cur.lang
+  const consentLangs = setup.spoken === 'auto' ? LANG_KEYS : [setup.spoken]
 
   return (
     <div className="app">
@@ -403,11 +561,18 @@ export default function App() {
 
       <main>
         {demo && stage !== 'setup' && (
-          <div className="banner info">Demo mode: no <code>OPENAI_API_KEY</code> is set. Use a sample story or answer the questions one by one. Set a key for full free-speech extraction and translation.</div>
+          <div className="banner info">Demo mode: no <code>OPENAI_API_KEY</code> is set. Language and document type are still detected; free speech is scanned only for simple details, and the rest is asked as questions. Set a key for full extraction and translation.</div>
         )}
         {!speech.speechSupported && <div className="banner warn">Voice input needs Chrome or Edge. You can still type, paste text, or use the sample stories.</div>}
         {voiceNote && <div className="banner warn">{voiceNote}</div>}
         {notice && <div className="banner warn" role="alert">{notice}</div>}
+        {langConfirm && (
+          <div className="banner info langconfirm" data-testid="lang-confirm">
+            <span lang={langConfirm}>{cfg.messages.doc_lang_switch[langConfirm]}</span>
+            <button className="btn small primary" onClick={() => answerLangConfirm(true)} data-testid="lang-confirm-yes">✓ {cfg.langs[langConfirm]}</button>
+            <button className="btn small ghost" onClick={() => answerLangConfirm(false)} data-testid="lang-confirm-keep">Keep {cfg.langs[cur.docLang]}</button>
+          </div>
+        )}
 
         {/* ---------------------------------------------------------------- SETUP */}
         {stage === 'setup' && (
@@ -420,14 +585,19 @@ export default function App() {
               </div>
             )}
             <h1>New document</h1>
-            <p className="lead">The citizen explains the problem in their own language. The app drafts the document, asks for anything missing, reads it back, and prepares a print-ready PDF for the petition writer to approve.</p>
+            <p className="lead">The citizen explains the problem in their own language. The app detects the language and the document needed, asks only for what is missing, reads it back, and prepares a print-ready PDF for the petition writer to approve.</p>
 
             <h3>1. What does the citizen need?</h3>
             <div className="doccards">
+              <button className={`doccard ${setup.docType === 'auto' ? 'sel' : ''}`} onClick={() => setSetup({ ...setup, docType: 'auto' })} aria-pressed={setup.docType === 'auto'} data-testid="doc-auto">
+                <b>Decide from the story</b>
+                <span>✨ Automatic</span>
+                <small>The co-pilot picks the document from what the citizen says, and asks if it is unclear.</small>
+              </button>
               {Object.entries(cfg.doc_types).map(([k, d]) => (
                 <button key={k} className={`doccard ${setup.docType === k ? 'sel' : ''}`} onClick={() => setSetup({ ...setup, docType: k })} aria-pressed={setup.docType === k} data-testid={`doc-${k}`}>
                   <b>{d.title.en}</b>
-                  <span lang={setup.spoken}>{d.title[setup.spoken]}</span>
+                  <span>{setup.spoken === 'auto' ? `${d.title.hi} · ${d.title.kn}` : d.title[setup.spoken]}</span>
                   <small>{d.summary.en}</small>
                 </button>
               ))}
@@ -437,20 +607,22 @@ export default function App() {
               <div>
                 <h3>2. Citizen speaks in</h3>
                 <div className="chips">
+                  <button className={`chip ${setup.spoken === 'auto' ? 'sel' : ''}`} onClick={() => setSetup((s) => ({ ...s, spoken: 'auto' }))} data-testid="spoken-auto">Detect automatically</button>
                   {Object.entries(cfg.langs).map(([l, name]) => (
-                    <button key={l} className={`chip ${setup.spoken === l ? 'sel' : ''}`} onClick={() => setSetup({ ...setup, spoken: l })} data-testid={`spoken-${l}`}>{name}</button>
+                    <button key={l} className={`chip ${setup.spoken === l ? 'sel' : ''}`} onClick={() => setSetup((s) => ({ ...s, spoken: l }))} data-testid={`spoken-${l}`}>{name}</button>
                   ))}
                 </div>
-                <p className="hint">Kannada, Hindi and English can be mixed while speaking.</p>
+                <p className="hint">Automatic: the co-pilot replies in the language the citizen speaks and follows them if they switch. Kannada, Hindi and English can be mixed.</p>
               </div>
               <div>
                 <h3>3. Document is written in</h3>
                 <div className="chips">
+                  <button className={`chip ${setup.docLang === 'auto' ? 'sel' : ''}`} onClick={() => setSetup({ ...setup, docLang: 'auto' })} data-testid="doclang-auto">Same as the citizen</button>
                   {Object.entries(cfg.langs).map(([l, name]) => (
                     <button key={l} className={`chip ${setup.docLang === l ? 'sel' : ''}`} onClick={() => setSetup({ ...setup, docLang: l })} data-testid={`doclang-${l}`}>{name}</button>
                   ))}
                 </div>
-                <p className="hint">Names and descriptions are converted into this language.</p>
+                <p className="hint">If the citizen asks for a language (“write it in Hindi”), that is used. Names and descriptions are converted into it.</p>
               </div>
             </div>
 
@@ -470,9 +642,9 @@ export default function App() {
 
             <label className="consent">
               <input type="checkbox" checked={setup.consent} onChange={(e) => setSetup({ ...setup, consent: e.target.checked })} data-testid="consent" />
-              <span lang={setup.spoken}>{cfg.messages.consent[setup.spoken]}</span>
+              <span>{consentLangs.map((l) => <span key={l} lang={l} className="consent-line">{cfg.messages.consent[l]}</span>)}</span>
             </label>
-            <button className="btn primary big" disabled={!setup.consent} onClick={() => { setStage('capture'); setNotice('') }} data-testid="start">
+            <button className="btn primary big" disabled={!setup.consent} onClick={startCase} data-testid="start">
               Start
             </button>
           </section>
@@ -487,43 +659,68 @@ export default function App() {
                   <div className="card">
                     <div className="chead">
                       <h2>What the citizen says</h2>
-                      <span className="tag" lang={setup.spoken}>{cfg.langs[setup.spoken]}</span>
+                      <span className="tag" lang={L} data-testid="lang-tag">{cfg.langs[L]}{autoLang ? (langDetected ? ' · detected' : ' · auto') : ''}</span>
                     </div>
-                    <textarea className="story" lang={setup.spoken} rows={6} value={story} data-testid="story"
+                    <textarea className="story" lang={L} rows={6} value={story} data-testid="story"
                       placeholder={micOn ? 'Listening… speak now' : 'Press the microphone and speak, or type / paste here. You can fix any word before the fields are filled.'}
                       onChange={(e) => setStory(e.target.value)} />
-                    {interim && <div className="interim" lang={setup.spoken}>{interim}…</div>}
+                    {interim && <div className="interim" lang={L}>{interim}…</div>}
                     <div className="row">
                       <button className={`mic ${micOn ? 'on' : ''}`} onClick={micOn ? stopMicAndProcess : startMic} aria-pressed={micOn} data-testid="mic">
                         <span aria-hidden>{micOn ? '■' : '🎙'}</span>
                         <span>{micOn ? 'Stop and fill fields' : 'Speak'}</span>
                       </button>
                       <button className="btn" disabled={!story.trim() || !!busy} onClick={() => processStory(story, storyConf.current)} data-testid="fill">Fill fields from text</button>
-                      <button className="btn ghost" onClick={useSample} disabled={!!busy} data-testid="sample">Try a sample story</button>
+                      {cur.docType
+                        ? <button className="btn ghost" onClick={() => useSample()} disabled={!!busy} data-testid="sample">Try a sample story</button>
+                        : Object.entries(cfg.doc_types).map(([k, d]) => (
+                          <button key={k} className="btn ghost small" onClick={() => useSample(k)} disabled={!!busy} data-testid={`sample-${k}`}>Sample: {d.title.en}</button>
+                        ))}
                     </div>
+                    {autoLang && speech.speechSupported && (
+                      <div className="reclang">
+                        <span className="hint">Microphone listens in</span>
+                        <div className="chips">
+                          {LANG_KEYS.map((l) => (
+                            <button key={l} type="button" disabled={micOn} className={`chip small ${L === l ? 'sel' : ''}`} onClick={() => switchLang(l, !question)} data-testid={`reclang-${l}`}>{cfg.langs[l]}</button>
+                          ))}
+                        </div>
+                        <span className="hint">Browsers cannot hear the language by themselves: typed text is detected automatically, and the microphone follows once the language is known.</span>
+                      </div>
+                    )}
                   </div>
 
                   {question && (
                     <div className="card ask" data-testid="question">
                       <div className="chead">
-                        <h2>Question {followups} of up to {cfg.rules.max_followups}</h2>
+                        <h2>{question.choice ? 'Which document?' : `Question ${followups} of up to ${cfg.rules.max_followups}`}</h2>
                         <span className={`pill ${qStatus}`}>{qStatus === 'speaking' ? '🔊 Asking' : qStatus === 'listening' ? '🎙 Listening' : qStatus === 'typing' ? '⌨ Type the answer' : ''}</span>
                       </div>
-                      <div className="bigq" lang={setup.spoken}>{question.text}</div>
-                      {repeatMsg && <div className="repeat" lang={setup.spoken}>{repeatMsg}</div>}
-                      {qStatus === 'listening' && heard && <div className="interim" lang={setup.spoken}>{heard}…</div>}
+                      {question.ack && <div className="ack" lang={L} data-testid="ack">{question.ack}</div>}
+                      <div className="bigq" lang={L}>{question.text}</div>
+                      {question.choice && (
+                        <div className="row">
+                          {Object.entries(cfg.doc_types).map(([k, d]) => (
+                            <button key={k} className="btn" lang={L} onClick={() => pickDocType(k)} data-testid={`choose-${k}`}>{d.title[L]}</button>
+                          ))}
+                        </div>
+                      )}
+                      {repeatMsg && <div className="repeat" lang={L}>{repeatMsg}</div>}
+                      {qStatus === 'listening' && heard && <div className="interim" lang={L}>{heard}…</div>}
+                      {!question.choice && <div className="hint" lang={L}>{msg('skip_hint')}</div>}
                       {typeBox ? (
                         <div className="typebox">
-                          <input type="text" lang={setup.spoken} autoFocus value={typeBox.value} data-testid="answer-input"
+                          <input type="text" lang={L} autoFocus value={typeBox.value} data-testid="answer-input"
                             placeholder="Type the answer (or fix what was heard)"
                             onChange={(e) => setTypeBox({ ...typeBox, value: e.target.value })}
                             onKeyDown={(e) => { if (e.key === 'Enter' && typeBox.value.trim()) typeBox.resolve({ text: typeBox.value.trim(), conf: null }) }} />
                           <button className="btn primary" disabled={!typeBox.value.trim()} onClick={() => typeBox.resolve({ text: typeBox.value.trim(), conf: null })} data-testid="answer-use">Use this answer</button>
-                          <button className="btn ghost" onClick={() => typeBox.resolve(null)}>Skip</button>
+                          <button className="btn ghost" onClick={() => typeBox.resolve({ skip: true })} data-testid="answer-skip">Skip / not applicable</button>
                         </div>
                       ) : (
                         <div className="row">
-                          <button className="btn small ghost" onClick={() => { speech.stopListening(); setTypeBox({ value: '', resolve: () => {} }); }} data-testid="type-instead">Type instead</button>
+                          <button className="btn small ghost" onClick={() => interrupt('type')} data-testid="type-instead">Type instead</button>
+                          <button className="btn small ghost" onClick={() => interrupt('skip')} data-testid="skip">Skip / not applicable</button>
                         </div>
                       )}
                     </div>
@@ -537,49 +734,80 @@ export default function App() {
                     <h2>Read back to the citizen</h2>
                     <span className={`pill ${rbStatus}`}>{rbStatus === 'speaking' ? '🔊 Reading' : rbStatus === 'listening' ? '🎙 Listening for yes / no' : ''}</span>
                   </div>
-                  <p className="say" lang={setup.spoken}>{msg('intro_readback')}</p>
-                  <ul className="rblines" lang={setup.spoken}>
+                  <p className="say" lang={L}>{msg('intro_readback')}</p>
+                  <ul className="rblines" lang={L}>
                     {readback.lines.map((ln) => (
                       <li key={ln.key}><span className="k">{ln.label}</span><span className="v">{ln.spoken}</span></li>
                     ))}
                   </ul>
-                  <p className="say big" lang={setup.spoken}>{msg('is_correct')}</p>
-                  {rbStatus === 'listening' && heard && <div className="interim" lang={setup.spoken}>{heard}…</div>}
-                  {repeatMsg && rbStatus !== 'listening' && <div className="repeat" lang={setup.spoken}>{repeatMsg}</div>}
+                  <p className="say big" lang={L}>{msg('is_correct')}</p>
+                  {rbStatus === 'listening' && heard && <div className="interim" lang={L}>{heard}…</div>}
+                  {repeatMsg && rbStatus !== 'listening' && <div className="repeat" lang={L}>{repeatMsg}</div>}
                   <div className="row">
                     <button className="btn primary big" disabled={missingNow.length > 0 || !!busy} onClick={confirmAll} data-testid="yes">✓ Yes, this is correct</button>
                     <button className="btn" onClick={() => { cancelRun(); const t = runRef.current; setHeard(''); listenForCorrection(t) }} data-testid="change">Something is wrong</button>
                     <button className="btn ghost" onClick={() => goReadback()} data-testid="reread">Read again</button>
                   </div>
                   {missingNow.length > 0 && <p className="msg err">Some required details are still empty. Fill them in the cards, then read again.</p>}
-                  <p className="hint">The citizen can say “yes” / “no”, or say what to change, for example “change the address to…”.</p>
+                  <p className="hint">The citizen can say “yes” / “no”, or say what to change, for example “change the address to…”. Document language: {cfg.langs[cur.docLang]}.</p>
                 </div>
               )}
 
               {stage === 'review' && (
                 <div className="card" data-testid="review">
-                  <div className="chead"><h2>Petition writer review</h2><span className="tag">{cfg.langs[setup.docLang]}</span></div>
+                  <div className="chead">
+                    <h2>Petition writer review</h2>
+                    <div className="review-lang-selector">
+                      <span className="hint">Doc language:</span>
+                      <div className="chips">
+                        {Object.entries(cfg.langs).map(([l, name]) => (
+                          <button
+                            key={l}
+                            type="button"
+                            className={`chip small ${cur.docLang === l ? 'sel' : ''}`}
+                            onClick={() => changeDocLang(l)}
+                            data-testid={`review-doclang-${l}`}
+                          >
+                            {name}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
                   <p className="hint">Check the wording. Every field can be edited. The citizen has confirmed the read-back; nothing prints until you approve.</p>
                   {docNotes._ && docNotes._.map((n, i) => <div className="msg note" key={i}>{n}</div>)}
                   {fieldList.filter((f) => f.required || docFields[f.key]).map((f) => (
                     <div className="rfield" key={f.key}>
                       <label>{f.label.en}</label>
                       {f.type === 'longtext' || f.type === 'address'
-                        ? <textarea rows={2} lang={setup.docLang} value={docFields[f.key] || ''} data-testid={`doc-${f.key}`} onChange={(e) => setDocFields({ ...docFields, [f.key]: e.target.value })} />
-                        : <input type="text" lang={setup.docLang} value={docFields[f.key] || ''} data-testid={`doc-${f.key}`} onChange={(e) => setDocFields({ ...docFields, [f.key]: e.target.value })} />}
+                        ? <textarea rows={2} lang={cur.docLang} value={docFields[f.key] || ''} data-testid={`doc-${f.key}`} onChange={(e) => setDocFields({ ...docFields, [f.key]: e.target.value })} />
+                        : <input type="text" lang={cur.docLang} value={docFields[f.key] || ''} data-testid={`doc-${f.key}`} onChange={(e) => setDocFields({ ...docFields, [f.key]: e.target.value })} />}
                       {(docNotes[f.key] || []).map((n, i) => <div className="msg note" key={i}>{n}</div>)}
+                      {langIssues[f.key] && <div className="msg err" data-testid={`lang-issue-${f.key}`}>{langIssues[f.key]}</div>}
                     </div>
                   ))}
                   <div className="two">
-                    <div className="rfield"><label>Place</label><input type="text" lang={setup.docLang} value={setup.place} onChange={(e) => setSetup({ ...setup, place: e.target.value })} /></div>
+                    <div className="rfield"><label>Place</label><input type="text" lang={cur.docLang} value={setup.place} onChange={(e) => setSetup({ ...setup, place: e.target.value })} />
+                      {langIssues._place && <div className="msg err" data-testid="lang-issue-place">{langIssues._place}</div>}</div>
                     <div className="rfield"><label>Date</label><input type="date" value={date} onChange={(e) => setDate(e.target.value)} /></div>
                   </div>
+                  {langIssues._office && <div className="msg err">Office: {langIssues._office}</div>}
+                  {Object.keys(langIssues).length > 0 && (
+                    <div className="banner warn" data-testid="mixed-warning">
+                      <b>{Object.keys(langIssues).length} value(s) are not in {cfg.langs[cur.docLang]}.</b> Rewrite them above.
+                      {' '}If a value must stay as written (an official name or identifier), tick:
+                      <label className="inline-check">
+                        <input type="checkbox" checked={allowMixed} onChange={(e) => setAllowMixed(e.target.checked)} data-testid="allow-mixed" />
+                        Keep these values as written
+                      </label>
+                    </div>
+                  )}
                   <label className="consent">
                     <input type="checkbox" checked={reviewed} onChange={(e) => setReviewed(e.target.checked)} data-testid="approve" />
                     <span>I am the petition writer. I have reviewed this document and approve it for printing.</span>
                   </label>
                   <div className="row">
-                    <button className="btn primary big" disabled={!reviewed || !!busy} onClick={generatePdf} data-testid="make-pdf">Generate PDF</button>
+                    <button className="btn primary big" disabled={!reviewed || !!busy || (Object.keys(langIssues).length > 0 && !allowMixed)} onClick={generatePdf} data-testid="make-pdf">Generate PDF</button>
                     {pdf && <>
                       <a className="btn" href={pdf.url} download={`${pdf.id}.pdf`} data-testid="download">Download PDF</a>
                       <button className="btn" onClick={() => window.open(pdf.url, '_blank')} data-testid="print">Open to print</button>
@@ -595,17 +823,31 @@ export default function App() {
                 <div className="card">
                   <div className="chead">
                     <h2>Document fields</h2>
-                    <small className="hint">{required.length - missingNow.length}/{required.length} required filled</small>
-                  </div>
-                  <div className="flist">
-                    {fieldList.map((f) => (
-                      <FieldCard key={f.key} spec={f} f={fields[f.key]} onChange={(v) => editField(f.key, v)} onBlur={refreshFields} />
-                    ))}
+                    {spec && <small className="hint">{required.length - missingNow.length}/{required.length} required filled</small>}
                   </div>
                   {stage === 'capture' && (
+                    <div className="doctype-row">
+                      <span className="hint">Document</span>
+                      <select value={cur.docType || ''} data-testid="doctype-select"
+                        onChange={(e) => (e.target.value ? pickDocType(e.target.value) : setCur({ docType: null }))}>
+                        <option value="">Not decided yet: detected from the story</option>
+                        {Object.entries(cfg.doc_types).map(([k, d]) => <option key={k} value={k}>{d.title.en}</option>)}
+                      </select>
+                    </div>
+                  )}
+                  {spec ? (
+                    <div className="flist">
+                      {fieldList.map((f) => (
+                        <FieldCard key={f.key} spec={f} f={fields[f.key]} onChange={(v) => editField(f.key, v)} onBlur={refreshFields} />
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="hint">The fields appear once the document type is known. Let the citizen tell their story, or choose the document above.</p>
+                  )}
+                  {stage === 'capture' && spec && (
                     <div className="row">
                       <button className="btn primary" disabled={missingNow.length > 0 || !!busy} onClick={() => goReadback()} data-testid="to-readback">Continue to read-back</button>
-                      {missingNow.length > 0 && Object.keys(fields).length > 0 && !question && (
+                      {missingNow.length > 0 && !question && (
                         <button className="btn" onClick={askRemaining} data-testid="ask-remaining">Ask the remaining questions</button>
                       )}
                     </div>
@@ -613,7 +855,7 @@ export default function App() {
                 </div>
               ) : (
                 <div className="card previewcard">
-                  <div className="chead"><h2>Document preview</h2><small className="hint">{cfg.doc_types[setup.docType].title.en}</small></div>
+                  <div className="chead"><h2>Document preview</h2><small className="hint">{spec && spec.title.en} · {cfg.langs[cur.docLang]}</small></div>
                   <iframe title="Document preview" className="preview" srcDoc={preview} sandbox="" data-testid="preview" />
                 </div>
               )}

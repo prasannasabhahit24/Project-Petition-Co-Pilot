@@ -5,7 +5,8 @@ import openai
 import pytest
 from fastapi.testclient import TestClient
 
-from app import config, llm, main
+from app import config, doclang, llm, main
+from app.detect import detect_language
 from app.docs import DOC_TYPES, required_keys
 from app.samples import SAMPLES
 
@@ -36,7 +37,7 @@ def test_health_and_config():
     cfg = client.get("/api/config").json()
     assert set(cfg["doc_types"]) == {"name_mismatch", "address_declaration", "govt_application"}
     assert len(cfg["samples"]) == 9
-    assert cfg["rules"]["max_followups"] == 5
+    assert cfg["rules"]["max_followups"] == config.MAX_FOLLOWUPS
 
 
 def test_sample_story_leaves_gaps_and_asks_in_fixed_order():
@@ -66,7 +67,7 @@ def test_followup_limit_is_enforced():
     res = extract("name_mismatch", "en", "nothing useful", fields={})
     assert res["question_reason"] == "ask"
     res = client.post("/api/refresh", json=dict(doc_type="name_mismatch", language="en", fields={},
-                                                 asked_keys=["a"], followups_done=5)).json()
+                                                 asked_keys=["a"], followups_done=config.MAX_FOLLOWUPS)).json()
     assert res["next_question"] is None and res["question_reason"] == "limit"
 
 
@@ -74,7 +75,7 @@ def test_already_asked_field_is_not_asked_again():
     res = client.post("/api/refresh", json=dict(doc_type="govt_application", language="kn", fields={},
                                                  asked_keys=["full_name"], followups_done=1)).json()
     assert res["next_question"]["key"] == "address"
-    assert "ನಿಮ್ಮ" in res["next_question"]["text"]  # question comes back in the citizen's language
+    assert detect_language(res["next_question"]["text"])[0] == "kn"  # question comes back in the citizen's language
 
 
 def test_free_speech_in_demo_mode_gives_honest_notice():
@@ -150,9 +151,15 @@ def doc_payload(doc, doc_lang="en", **over):
                                     age="30", address="45, Ward 3, Hosakote, 562114", residing_since="January 2019",
                                     purpose="gas connection"),
         "govt_application": dict(full_name="Mahesh Gowda", address="Kodihalli, 562160", phone="9876543210",
-                                 subject="Street light repair", request_details="The street light is off."),
+                                 subject="Request to repair the street light on the village road",
+                                 request_details="There is no street light on our village road."),
     }[doc]
-    p = dict(doc_type=doc, doc_language=doc_lang, office="tahsildar", place="Tumakuru", date="2026-11-28",
+    place = "Tumakuru"
+    if doc_lang != "en":  # a Hindi / Kannada document is filled with Hindi / Kannada values
+        fields = {k: doclang.demo_translate(k, v, doc_lang)[0] for k, v in fields.items()}
+        place = doclang.demo_translate("_place", place, doc_lang)[0]
+        assert not doclang.language_issues(list(fields), doc_lang, fields, place), fields
+    p = dict(doc_type=doc, doc_language=doc_lang, office="tahsildar", place=place, date="2026-11-28",
              doc_fields=fields, statuses={k: "CONFIRMED" for k in fields}, citizen_confirmed=True, writer_approved=True)
     p.update(over)
     return p
@@ -242,7 +249,8 @@ def test_finalize_never_lets_the_model_change_numbers(monkeypatch):
         "age": dict(value="34", status="CONFIRMED"),
     })
     out = client.post("/api/finalize", json=body).json()
-    assert out["doc_fields"]["address"] == "Tumakuru, 572101"  # original kept
+    # the model's answer (572102) is rejected; the built-in translator then gives Kannada with the original digits
+    assert out["doc_fields"]["address"] == "ತುಮಕೂರು, 572101"
     assert out["notes"]["address"]
     assert out["doc_fields"]["purpose"] == "ಪಾಸ್ಪೋರ್ಟ್ ಅರ್ಜಿ"
     assert out["doc_fields"]["age"] == "34"

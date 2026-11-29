@@ -4,11 +4,11 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 
-from . import config, llm, render, service
+from . import config, doclang, llm, render, service
 from .docs import (DOC_TYPES, FIELDS, LANGS, MESSAGES, NO_WORDS, OFFICES, SPEECH_LANG, YES_WORDS, doc_keys,
                    required_keys)
-from .models import (DocumentRequest, ExtractRequest, FieldsResponse, FinalizeRequest, FinalizeResponse,
-                     ReadbackRequest, ReadbackResponse, RefreshRequest)
+from .models import (DetectRequest, DetectResponse, DocumentRequest, ExtractRequest, FieldsResponse, FinalizeRequest,
+                     FinalizeResponse, ReadbackRequest, ReadbackResponse, RefreshRequest)
 from .samples import SAMPLES
 
 logging.basicConfig(level=logging.INFO)
@@ -86,6 +86,12 @@ def _llm_guard(fn, *a, **kw):
         raise HTTPException(503, detail={"code": "LLM_UNAVAILABLE", "message": str(e)})
 
 
+@app.post("/api/detect", response_model=DetectResponse)
+def detect_endpoint(req: DetectRequest):
+    """Spoken language, document type and requested document language. Deterministic; works in demo mode."""
+    return service.detect_story(req.text, req.mode)
+
+
 @app.post("/api/extract", response_model=FieldsResponse)
 def extract(req: ExtractRequest):
     _check_doc(req.doc_type)
@@ -108,19 +114,43 @@ def readback(req: ReadbackRequest):
 
 @app.post("/api/finalize", response_model=FinalizeResponse)
 def finalize(req: FinalizeRequest):
+    """Every value that goes into the document, in the document language.
+
+    Each value is checked on its own: values can be in any language, whatever the citizen spoke at that moment
+    (the conversation language says nothing about an earlier answer). API mode: the model translates, with one
+    retry for anything still mixed. Demo mode / AI down: the built-in translator. Whatever is still not in the
+    document language is returned in language_issues; preview shows it and the PDF refuses it."""
     _check_doc(req.doc_type)
-    values = {k: st.value for k, st in req.fields.items() if st.value and k in doc_keys(req.doc_type)}
+    lang = req.doc_language
+    keys = doc_keys(req.doc_type)
+    values = {k: st.value for k, st in req.fields.items() if st.value and k in keys}
+    if req.place.strip():
+        values["_place"] = req.place.strip()
+    if req.office == "other" and (req.office_other or "").strip():
+        values["_office"] = req.office_other.strip()
     notes: dict[str, list[str]] = {}
     out = dict(values)
     if llm.available():
         try:
-            out, notes = llm.finalize(req.doc_type, req.spoken_language, req.doc_language, values)
-        except llm.LLMUnavailable as e:  # never block the writer: keep the citizen's own wording
-            log.warning("finalize fell back to original wording: %s", e)
-            notes = {"_": ["AI re-wording was unavailable, so the wording is as captured. Please edit as needed."]}
-    elif req.spoken_language != req.doc_language:
-        notes = {"_": ["Demo mode: values are not translated into the document language. Edit them or set an API key."]}
-    return FinalizeResponse(doc_fields=out, notes=notes, mode=_mode())  # type: ignore[arg-type]
+            out, notes = llm.finalize(req.doc_type, req.spoken_language, lang, values)
+        except llm.LLMUnavailable as e:  # never block the writer: fall back to the built-in translator
+            log.warning("finalize fell back to the built-in translator: %s", e)
+            notes = {"_": ["AI translation was unavailable. Values were translated where possible; "
+                           "check the fields marked as not in the document language."]}
+    for k, v in list(out.items()):  # built-in translator: demo mode, and a safety net after the model
+        new, note = doclang.demo_translate(k, v, lang)
+        if new != v:
+            out[k] = new
+            if note:
+                notes.setdefault(k, []).append(note)
+    place, office_other = out.pop("_place", req.place), out.pop("_office", req.office_other)
+    issues = doclang.language_issues(keys, lang, out, place, office_other)
+    if issues and not llm.available():
+        notes.setdefault("_", []).append(
+            f"Demo mode: {len(issues)} value(s) could not be translated into {doclang.LANG_NAME[lang]} without an "
+            "API key. They are marked below: rewrite them, or set OPENAI_API_KEY.")
+    return FinalizeResponse(doc_fields=out, notes=notes, mode=_mode(), place=place,  # type: ignore[arg-type]
+                            office_other=office_other, language_issues=issues)
 
 
 def _render(req: DocumentRequest):
@@ -129,10 +159,15 @@ def _render(req: DocumentRequest):
                               req.doc_fields)
 
 
+def _language_issues(req: DocumentRequest) -> dict[str, str]:
+    office_other = req.office_other if req.office == "other" else None
+    return doclang.language_issues(doc_keys(req.doc_type), req.doc_language, req.doc_fields, req.place, office_other)
+
+
 @app.post("/api/preview")
 def preview(req: DocumentRequest):
     html_str, ident = _render(req)
-    return {"html": html_str, "doc_id": ident}
+    return {"html": html_str, "doc_id": ident, "language_issues": _language_issues(req)}
 
 
 @app.post("/api/pdf")
@@ -150,6 +185,11 @@ def pdf(req: DocumentRequest):
     if unconfirmed:
         raise HTTPException(409, detail={"code": "UNCONFIRMED_FIELDS", "message": "Some fields are not confirmed",
                                          "fields": unconfirmed})
+    issues = _language_issues(req)
+    if issues and not req.allow_mixed_language:  # one document, one language: never print a mixed document silently
+        raise HTTPException(409, detail={"code": "MIXED_LANGUAGE",
+                                         "message": f"Some values are not in {doclang.LANG_NAME[req.doc_language]}",
+                                         "fields": list(issues), "issues": issues})
     html_str, ident = _render(req)
     data = render.render_pdf(html_str)
     return Response(content=data, media_type="application/pdf",

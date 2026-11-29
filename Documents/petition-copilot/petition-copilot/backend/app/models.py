@@ -19,8 +19,9 @@ class FieldState(BaseModel):
 
 class Question(BaseModel):
     key: str
-    text: str
+    text: str  # the question itself
     label: str
+    ack: Optional[str] = None  # short lead-in spoken before it ("I can help you prepare the complaint.")
 
 
 class ExtractRequest(BaseModel):
@@ -34,6 +35,8 @@ class ExtractRequest(BaseModel):
     sample_id: Optional[str] = None
     asked_keys: list[str] = Field(default_factory=list)
     followups_done: int = 0
+    # Detect the language of each reply and continue the conversation in it if the citizen switches.
+    auto_language: bool = False
 
 
 class RefreshRequest(BaseModel):
@@ -52,6 +55,24 @@ class FieldsResponse(BaseModel):
     missing_required: list[str] = Field(default_factory=list)
     mode: Literal["live", "demo"] = "demo"
     notice: Optional[str] = None
+    language: Lang = "en"  # conversation language in effect (may differ from the request if auto-detected)
+    language_switched: bool = False
+    skipped: bool = False  # the citizen said "skip" / "not applicable"
+
+
+class DetectRequest(BaseModel):
+    text: str
+    mode: Literal["story", "doc_choice"] = "story"
+
+
+class DetectResponse(BaseModel):
+    language: Optional[Lang] = None
+    language_confidence: float = 0.0
+    doc_type: Optional[str] = None
+    doc_type_confidence: float = 0.0
+    doc_language_requested: Optional[Lang] = None
+    complaint: bool = False
+    mode: Literal["live", "demo"] = "demo"
 
 
 class ReadbackRequest(BaseModel):
@@ -78,12 +99,20 @@ class FinalizeRequest(BaseModel):
     spoken_language: Lang
     doc_language: Lang
     fields: dict[str, FieldState]
+    # also printed in the document, so they are translated too
+    place: str = ""
+    office: str = "tahsildar"
+    office_other: Optional[str] = None
 
 
 class FinalizeResponse(BaseModel):
     doc_fields: dict[str, str]
     notes: dict[str, list[str]] = Field(default_factory=dict)
     mode: Literal["live", "demo"] = "demo"
+    place: str = ""
+    office_other: Optional[str] = None
+    # values still not in the document language: key -> explanation ("_place", "_office" for those two)
+    language_issues: dict[str, str] = Field(default_factory=dict)
 
 
 class DocumentRequest(BaseModel):
@@ -97,3 +126,5 @@ class DocumentRequest(BaseModel):
     statuses: dict[str, Status] = Field(default_factory=dict)
     citizen_confirmed: bool = False
     writer_approved: bool = False
+    # the writer has seen the language warnings and keeps these values as written (e.g. an official name)
+    allow_mixed_language: bool = False

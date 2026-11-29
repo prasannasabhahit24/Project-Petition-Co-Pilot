@@ -8,10 +8,10 @@ services:
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
       OPENAI_FALLBACK_MODELS: ${OPENAI_FALLBACK_MODELS:-gpt-6-luna,gpt-5.4-mini}
       LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-25}
-      MAX_FOLLOWUPS: ${MAX_FOLLOWUPS:-5}
+      MAX_FOLLOWUPS: ${MAX_FOLLOWUPS:-10}
       PDF_FOOTER_NOTE: ${PDF_FOOTER_NOTE:-1}
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')" ]
       interval: 5s
       timeout: 3s
       retries: 12

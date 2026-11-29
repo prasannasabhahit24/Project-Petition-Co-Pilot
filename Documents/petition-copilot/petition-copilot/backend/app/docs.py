@@ -15,7 +15,7 @@ FIELDS = {
     "full_name": dict(
         type="name", digits=False,
         label=dict(en="Full name", hi="पूरा नाम", kn="ಪೂರ್ಣ ಹೆಸರು"),
-        q=dict(en="What is your full name?", hi="आपका पूरा नाम क्या है?", kn="ನಿಮ್ಮ ಪೂರ್ಣ ಹೆಸರು ಏನು?"),
+        q=dict(en="May I know your full name?", hi="कृपया अपना पूरा नाम बताइए।", kn="ದಯವಿಟ್ಟು ನಿಮ್ಮ ಪೂರ್ಣ ಹೆಸರನ್ನು ತಿಳಿಸಿ."),
         desc="Full name of the person making the document",
     ),
     "name_variant_a": dict(
@@ -82,16 +82,16 @@ FIELDS = {
     "age": dict(
         type="number", digits=False,
         label=dict(en="Age", hi="उम्र", kn="ವಯಸ್ಸು"),
-        q=dict(en="How old are you?", hi="आपकी उम्र कितनी है?", kn="ನಿಮ್ಮ ವಯಸ್ಸು ಎಷ್ಟು?"),
+        q=dict(en="May I know your age?", hi="कृपया अपनी उम्र बताइए।", kn="ದಯವಿಟ್ಟು ನಿಮ್ಮ ವಯಸ್ಸನ್ನು ತಿಳಿಸಿ."),
         desc="Age in years, digits only",
     ),
     "address": dict(
         type="address", digits=True,
         label=dict(en="Address", hi="पता", kn="ವಿಳಾಸ"),
         q=dict(
-            en="What is your full address, with village or area, taluk, district and PIN code?",
-            hi="आपका पूरा पता क्या है? गांव या इलाका, तहसील, ज़िला और पिन कोड बताइए।",
-            kn="ನಿಮ್ಮ ಪೂರ್ಣ ವಿಳಾಸ ಹೇಳಿ: ಗ್ರಾಮ ಅಥವಾ ಬಡಾವಣೆ, ತಾಲ್ಲೂಕು, ಜಿಲ್ಲೆ ಮತ್ತು ಪಿನ್ ಕೋಡ್.",
+            en="Where do you live? Please tell me the full address, with village or area, taluk, district and PIN code.",
+            hi="आप कहाँ रहते हैं? कृपया पूरा पता बताइए: गांव या इलाका, तहसील, ज़िला और पिन कोड।",
+            kn="ನೀವು ಎಲ್ಲಿ ವಾಸವಾಗಿದ್ದೀರಿ? ದಯವಿಟ್ಟು ಪೂರ್ಣ ವಿಳಾಸ ಹೇಳಿ: ಗ್ರಾಮ ಅಥವಾ ಬಡಾವಣೆ, ತಾಲ್ಲೂಕು, ಜಿಲ್ಲೆ ಮತ್ತು ಪಿನ್ ಕೋಡ್.",
         ),
         desc="Current residential address exactly as spoken (house no., village/area, taluk, district, PIN)",
     ),
@@ -128,16 +128,17 @@ FIELDS = {
     "phone": dict(
         type="phone", digits=True,
         label=dict(en="Mobile number", hi="मोबाइल नंबर", kn="ಮೊಬೈಲ್ ಸಂಖ್ಯೆ"),
-        q=dict(en="What is your mobile number?", hi="आपका मोबाइल नंबर क्या है?", kn="ನಿಮ್ಮ ಮೊಬೈಲ್ ಸಂಖ್ಯೆ ಏನು?"),
+        q=dict(en="Which mobile number can the office contact you on?", hi="कार्यालय आपसे किस मोबाइल नंबर पर संपर्क कर सकता है?",
+               kn="ಕಚೇರಿಯವರು ನಿಮ್ಮನ್ನು ಯಾವ ಮೊಬೈಲ್ ಸಂಖ್ಯೆಯಲ್ಲಿ ಸಂಪರ್ಕಿಸಬಹುದು?"),
         desc="10-digit mobile number, digits only",
     ),
     "subject": dict(
         type="text", digits=False,
         label=dict(en="Subject", hi="विषय", kn="ವಿಷಯ"),
         q=dict(
-            en="What is this application about? Please say it in one line.",
-            hi="यह आवेदन किस बारे में है? एक पंक्ति में बताइए।",
-            kn="ಈ ಅರ್ಜಿ ಯಾವ ವಿಷಯದ ಬಗ್ಗೆ? ಒಂದು ವಾಕ್ಯದಲ್ಲಿ ಹೇಳಿ.",
+            en="In one line, what is this about?",
+            hi="एक पंक्ति में बताइए, यह किस बारे में है?",
+            kn="ಒಂದು ವಾಕ್ಯದಲ್ಲಿ ಹೇಳಿ, ಇದು ಯಾವ ವಿಷಯದ ಬಗ್ಗೆ?",
         ),
         desc="One-line subject of the application, using only what the speaker said",
     ),
@@ -145,9 +146,9 @@ FIELDS = {
         type="longtext", digits=False,
         label=dict(en="Problem and request", hi="समस्या और मांग", kn="ಸಮಸ್ಯೆ ಮತ್ತು ಕೋರಿಕೆ"),
         q=dict(
-            en="Please explain the problem and what you are requesting.",
-            hi="कृपया समस्या और आपकी मांग विस्तार से बताइए।",
-            kn="ದಯವಿಟ್ಟು ಸಮಸ್ಯೆ ಮತ್ತು ನಿಮ್ಮ ಕೋರಿಕೆಯನ್ನು ವಿವರಿಸಿ.",
+            en="What is the problem, and what would you like the office to do about it?",
+            hi="समस्या क्या है, और आप कार्यालय से क्या करवाना चाहते हैं?",
+            kn="ಸಮಸ್ಯೆ ಏನು, ಮತ್ತು ಕಚೇರಿಯವರು ಅದರ ಬಗ್ಗೆ ಏನು ಮಾಡಬೇಕೆಂದು ನೀವು ಬಯಸುತ್ತೀರಿ?",
         ),
         desc="The problem and what is being requested, in the speaker's own facts, first person",
     ),
@@ -257,11 +258,50 @@ MESSAGES = {
         kn="ಈ ದಾಖಲೆ ಸಿದ್ಧಪಡಿಸಲು ನನ್ನ ಧ್ವನಿಯನ್ನು ಬಳಸಲು ನಾನು ಒಪ್ಪುತ್ತೇನೆ. ನನ್ನ ಮಾತನ್ನು ಸ್ಪೀಚ್ ಮತ್ತು ಎಐ ಸೇವೆಗಳು "
            "ಪ್ರಕ್ರಿಯೆಗೊಳಿಸುತ್ತವೆ. ಈ ಆ್ಯಪ್ ಯಾವುದೇ ಆಡಿಯೋ ಉಳಿಸುವುದಿಲ್ಲ.",
     ),
+    "which_doc": dict(
+        en="Which document do you need? A name mismatch affidavit, an address declaration, or an application "
+           "or complaint to an office?",
+        hi="आपको कौन सा दस्तावेज़ चाहिए? नाम में अंतर का शपथ-पत्र, पते की घोषणा, या किसी कार्यालय को आवेदन या शिकायत?",
+        kn="ನಿಮಗೆ ಯಾವ ದಾಖಲೆ ಬೇಕು? ಹೆಸರಿನ ವ್ಯತ್ಯಾಸ ಪ್ರಮಾಣಪತ್ರ, ವಿಳಾಸ ಘೋಷಣೆ, ಅಥವಾ ಕಚೇರಿಗೆ ಅರ್ಜಿ ಅಥವಾ ದೂರು?",
+    ),
+    "doc_lang_switch": dict(
+        en="You are now speaking in English. Should the document also be written in English?",
+        hi="आप अब हिन्दी में बात कर रहे हैं। क्या दस्तावेज़ भी हिन्दी में लिखा जाए?",
+        kn="ನೀವು ಈಗ ಕನ್ನಡದಲ್ಲಿ ಮಾತನಾಡುತ್ತಿದ್ದೀರಿ. ದಾಖಲೆಯನ್ನೂ ಕನ್ನಡದಲ್ಲಿ ಬರೆಯಬೇಕೇ?",
+    ),
+    "skip_hint": dict(
+        en="If this does not apply, say “skip”.",
+        hi="अगर यह लागू नहीं होता, तो “छोड़ें” बोलिए।",
+        kn="ಇದು ಅನ್ವಯಿಸದಿದ್ದರೆ “ಬಿಡಿ” ಎಂದು ಹೇಳಿ.",
+    ),
+    "skipped": dict(en="Okay, let us skip that.", hi="ठीक है, इसे छोड़ देते हैं।", kn="ಸರಿ, ಇದನ್ನು ಬಿಡೋಣ."),
     "start_prompt": dict(
         en="Please tell me, in your own words, what you need.",
         hi="कृपया अपनी भाषा में बताइए कि आपको क्या चाहिए।",
         kn="ದಯವಿಟ್ಟು ನಿಮ್ಮ ಭಾಷೆಯಲ್ಲಿ ನಿಮಗೆ ಏನು ಬೇಕು ಎಂದು ಹೇಳಿ.",
     ),
+}
+
+# Opening line before the first follow-up question, per document (and "complaint" when the citizen said so).
+HELP_INTRO = {
+    "complaint": dict(en="I can help you prepare the complaint.", hi="मैं आपकी शिकायत तैयार करने में मदद करूँगा।",
+                      kn="ನಿಮ್ಮ ದೂರನ್ನು ಸಿದ್ಧಪಡಿಸಲು ಸಹಾಯ ಮಾಡುತ್ತೇನೆ."),
+    "govt_application": dict(en="I can help you prepare the application.",
+                             hi="मैं आपका आवेदन तैयार करने में मदद करूँगा।",
+                             kn="ನಿಮ್ಮ ಅರ್ಜಿಯನ್ನು ಸಿದ್ಧಪಡಿಸಲು ಸಹಾಯ ಮಾಡುತ್ತೇನೆ."),
+    "name_mismatch": dict(en="I can help you prepare the name mismatch affidavit.",
+                          hi="मैं आपका नाम में अंतर का शपथ-पत्र तैयार करने में मदद करूँगा।",
+                          kn="ನಿಮ್ಮ ಹೆಸರಿನ ವ್ಯತ್ಯಾಸ ಪ್ರಮಾಣಪತ್ರವನ್ನು ಸಿದ್ಧಪಡಿಸಲು ಸಹಾಯ ಮಾಡುತ್ತೇನೆ."),
+    "address_declaration": dict(en="I can help you prepare the address declaration.",
+                                hi="मैं आपकी पते की घोषणा तैयार करने में मदद करूँगा।",
+                                kn="ನಿಮ್ಮ ವಿಳಾಸ ಘೋಷಣೆಯನ್ನು ಸಿದ್ಧಪಡಿಸಲು ಸಹಾಯ ಮಾಡುತ್ತೇನೆ."),
+}
+
+# Short acknowledgements before the next question, rotated so the dialogue does not sound robotic.
+ACKS = {
+    "en": ["Thank you.", "Got it.", "Okay, noted."],
+    "hi": ["धन्यवाद।", "ठीक है।", "समझ गया।"],
+    "kn": ["ಧನ್ಯವಾದಗಳು.", "ಸರಿ.", "ಅರ್ಥವಾಯಿತು."],
 }
 
 # Whole-word matches on short utterances (<= 3 words) count as a spoken yes / no.

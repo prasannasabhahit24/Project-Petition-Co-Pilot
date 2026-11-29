@@ -21,7 +21,7 @@ OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "").strip() or None
 LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "25"))
 
 # Product rules (starting values, tune against real test audio)
-MAX_FOLLOWUPS = int(os.getenv("MAX_FOLLOWUPS", "5"))
+MAX_FOLLOWUPS = int(os.getenv("MAX_FOLLOWUPS", "10"))
 LOW_CONFIDENCE_THRESHOLD = float(os.getenv("LOW_CONFIDENCE_THRESHOLD", "0.85"))
 STT_MIN_CONFIDENCE = float(os.getenv("STT_MIN_CONFIDENCE", "0.6"))
 STT_LOW_CONFIDENCE = float(os.getenv("STT_LOW_CONFIDENCE", "0.75"))

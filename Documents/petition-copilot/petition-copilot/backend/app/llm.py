@@ -108,7 +108,7 @@ def _fields_schema(keys: list[str]) -> dict:
 
 
 EXTRACT_SYSTEM = """You fill in fields of an Indian legal document from what a citizen said out loud.
-The text is a speech-recognition transcript in Kannada, Hindi or English (often mixed). It may contain recognition errors.
+The text is a speech-recognition transcript in Kannada, Hindi or English (often mixed, sometimes Hindi or Kannada written in Latin letters). It may contain recognition errors.
 
 STRICT RULES
 1. Use ONLY what the citizen actually said. If a field is not stated, return null for it. NEVER guess or invent names, numbers, dates, addresses, relations or reasons.
@@ -149,45 +149,100 @@ def extract(doc_type: str, language: str, utterance: str, mode: str, focus_field
     return out
 
 
-FINALIZE_SYSTEM = """You prepare the final wording for an Indian legal document. The values below were captured from a citizen's speech.
-Write each value in the DOCUMENT LANGUAGE given.
+FINALIZE_SYSTEM = """You prepare the values that will be inserted into an Indian legal document.
+The WHOLE document is written in {lang}. The fixed wording of the document is already in {lang}; every value you return is inserted into it, so EVERY value must be written ENTIRELY in {lang}, in {lang}'s script.
+The values were captured from a citizen's speech. Each value may be in English, Hindi or Kannada, or a mix, whatever language the citizen happened to use at that moment. Do not assume they are already in {lang}.
 
 STRICT RULES
-1. Personal names and place names: transliterate into the document language's script. Do not translate their meaning.
-2. Descriptive fields (document names, purpose, subject, request details, residing-since, addresses): translate into the document language in simple, formal, polite register. Keep exactly the same meaning.
-3. Do NOT add or remove any fact, name, date, number or reason. Do not add legal conclusions.
-4. Keep every digit sequence (PIN codes, house numbers, years, phone numbers) exactly as given, in ASCII digits.
-5. If a value is already in the document language and formal, return it unchanged.
+1. Descriptive values (document names, purpose, subject, problem and request, period of residence, addresses, office): translate them fully into {lang} in a simple, formal, polite register. No word of another language may remain. Official or brand names with no translation are written in {lang}'s script (e.g. "Aadhaar card" is "आधार कार्ड" in Hindi, "ಆಧಾರ್ ಕಾರ್ಡ್" in Kannada, "Aadhaar card" in English).
+2. Personal names and place names: transliterate into {lang}'s script (Latin letters for English). Never translate their meaning, never change the person or place.
+3. Addresses: return only the address itself (e.g. "I live at Kodihalli village in Channapatna taluk and the PIN is 562160" becomes the {lang} form of "Kodihalli village, Channapatna taluk, 562160"). The document adds the surrounding sentence.
+4. Do NOT add or remove any fact, name, date, number or reason. Do not add legal conclusions.
+5. Keep every digit sequence (PIN codes, house numbers, years, phone numbers) exactly, in ASCII digits. Their order may change only where {lang} grammar requires it.
+6. A value that is already fully in {lang} and formal is returned unchanged.
 Return JSON only, one entry per key given."""
 
+_RETRY = ("Your previous answer for these values still contained words in another language or script. "
+          "Rewrite each value COMPLETELY in {lang}, following every rule.")
+
 _REWORD_TYPES = ("name", "text", "longtext", "address")
+EXTRA_MEANING = {  # non-field values that are also printed in the document
+    "_place": "Town or village where the document is signed",
+    "_office": "Name of the office or authority the document is addressed to",
+}
 
 
 def finalize(doc_type: str, spoken_language: str, doc_language: str,
              values: dict[str, str]) -> tuple[dict[str, str], dict[str, list[str]]]:
-    """Return (values in document language, per-field notes). Numbers/relations are never sent to the model."""
-    todo = {k: v for k, v in values.items() if v and FIELDS[k]["type"] in _REWORD_TYPES}
+    """Return (values in document language, per-field notes). Numbers/relations are never sent to the model.
+
+    Values still not in the document language after the first answer are sent once more with an explicit retry
+    instruction. Whatever is still wrong after that is reported by the caller's language check, never hidden."""
+    from .doclang import value_issue
+
+    def meaning(k: str) -> str:
+        return EXTRA_MEANING.get(k) or FIELDS[k]["desc"]
+
+    def ftype(k: str) -> str:
+        return "text" if k in EXTRA_MEANING else FIELDS[k]["type"]
+
+    todo = {k: v for k, v in values.items() if v and (k in EXTRA_MEANING or FIELDS[k]["type"] in _REWORD_TYPES)}
     out = dict(values)
     notes: dict[str, list[str]] = {}
     if not todo:
         return out, notes
-    keys = list(todo.keys())
-    payload = {
-        "document_language": LANG_NAME_FOR_LLM[doc_language],
-        "spoken_language": LANG_NAME_FOR_LLM[spoken_language],
-        "values": [{"key": k, "meaning": FIELDS[k]["desc"], "value": v} for k, v in todo.items()],
-    }
-    data = _chat_json(FINALIZE_SYSTEM, json.dumps(payload, ensure_ascii=False), "document_wording", _fields_schema(keys))
-    for item in data.get("fields", []):
-        k, new = item.get("key"), (item.get("value") or "").strip()
-        if k not in todo or not new:
-            continue
-        # Guard: the model may not change any number.
-        if digit_runs(new) != digit_runs(todo[k]):
-            notes.setdefault(k, []).append("AI re-wording changed a number, so the original was kept")
-            continue
-        out[k] = ascii_digits(new)
+    lang = LANG_NAME_FOR_LLM[doc_language]
+    system = FINALIZE_SYSTEM.replace("{lang}", lang)
+
+    def ask(items: dict[str, str], retry: bool) -> None:
+        payload = {
+            "document_language": lang,
+            "values": [{"key": k, "meaning": meaning(k), "value": v} for k, v in items.items()],
+        }
+        if retry:
+            payload["instruction"] = _RETRY.replace("{lang}", lang)
+        data = _chat_json(system, json.dumps(payload, ensure_ascii=False), "document_wording",
+                          _fields_schema(list(items)))
+        for item in data.get("fields", []):
+            k, new = item.get("key"), (item.get("value") or "").strip()
+            if k not in items or not new:
+                continue
+            # Guard: the model may not change any number (the order may change with the grammar).
+            if sorted(digit_runs(new)) != sorted(digit_runs(todo[k])):
+                notes.setdefault(k, []).append("AI re-wording changed a number, so the original was kept")
+                continue
+            out[k] = ascii_digits(new)
+
+    ask(todo, retry=False)
+    leftover = {k: out[k] for k in todo if value_issue(doc_language, out[k], ftype(k))}
+    if leftover:
+        ask(leftover, retry=True)
     return out, notes
+
+
+CLASSIFY_SYSTEM = """Classify what a citizen in India said to a petition writer.
+language: the language they are speaking: "en" (English), "hi" (Hindi, also Hindi written in Latin letters) or "kn" (Kannada, also Kannada written in Latin letters); null if it cannot be told.
+doc_type: which document they need, or null if it is not clear:
+  "name_mismatch"       - their name is spelled differently in two documents
+  "address_declaration" - a declaration of where they live and since when
+  "govt_application"    - an application, request or complaint to a government office (e.g. broken street light, road, water)
+Do not guess. Return JSON only."""
+
+
+def classify(text: str) -> dict:
+    """{"language": en|hi|kn|None, "doc_type": key|None}. Used only when the keyword rules could not decide."""
+    schema = {
+        "type": "object",
+        "properties": {
+            "language": {"type": ["string", "null"], "enum": ["en", "hi", "kn", None]},
+            "doc_type": {"type": ["string", "null"], "enum": [*DOC_TYPES.keys(), None]},
+        },
+        "required": ["language", "doc_type"],
+        "additionalProperties": False,
+    }
+    data = _chat_json(CLASSIFY_SYSTEM, json.dumps({"citizen_said": text}, ensure_ascii=False), "classify", schema)
+    return {"language": data.get("language") if data.get("language") in ("en", "hi", "kn") else None,
+            "doc_type": data.get("doc_type") if data.get("doc_type") in DOC_TYPES else None}
 
 
 def ping() -> str:

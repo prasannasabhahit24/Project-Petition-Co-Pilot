@@ -50,6 +50,14 @@ Check your key and model: `curl "http://localhost:3000/api/health?deep=true"`.
 4. **Read-back.** The app reads the important details aloud: numbers digit by digit, uncertain names spelled out. The citizen says yes, no, or what to change ("change the address to ..."); a correction is applied and only the changed details are read again.
 5. **Review.** The petition writer sees the formal wording, edits any field, sees a live preview, ticks the approval box and generates the A4 PDF.
 
+### Language and document detection
+
+* **Spoken language** is detected from what the citizen says, by script, plus romanised Hindi / Kannada word lists (`backend/app/detect.py`). The co-pilot replies in that language. If the citizen switches mid-conversation, it follows them and asks, in the new language, whether the document should switch too. Short answers such as names and numbers never trigger a switch.
+* **Document type** is picked from the story ("no streetlight… I want to submit a complaint" → application / complaint). If it is unclear, the citizen is asked which document they need.
+* **Document language** follows the citizen unless they ask for one ("write it in Hindi") or the writer picks one.
+* The writer can still fix any of these by hand in setup or on the capture screen. Browser speech recognition cannot detect languages by itself, so the microphone starts in the device language and follows once the language is known.
+* Saying "skip" / "छोड़ें" / "ಬಿಡಿ" skips a question. The word is never written into the field.
+
 ### When things go wrong
 
 | Situation | What happens |
@@ -70,6 +78,8 @@ Check your key and model: `curl "http://localhost:3000/api/health?deep=true"`.
 * A value edited by the writer is never overwritten by the AI.
 * `POST /api/pdf` returns **409** unless the citizen confirmed the read-back, the writer approved, every required field is present and every required field is confirmed.
 * Each PDF carries a content-derived document ID in the footer.
+* **One document, one language** (`backend/app/doclang.py`). Every value printed in the document is checked against the document language: the fields, the place and a typed office name. Each value is checked separately, whatever language it was captured in. Preview lists anything that doesn't match. `POST /api/pdf` returns **409 `MIXED_LANGUAGE`** unless it is fixed, or the writer ticks "keep these values as written".
+* Translation: with an API key, the model is told to write every value entirely in the document language, with one retry for anything still mixed. Without a key, or if the AI is down, a built-in translator covers the sample stories, common document names, address words and known places, and "Month YYYY" dates. It also converts names between Devanagari and Kannada script. Anything else is flagged for the writer, never guessed.
 
 ## Architecture (as built)
 
