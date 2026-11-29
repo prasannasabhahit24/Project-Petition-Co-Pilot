@@ -14,7 +14,7 @@ Co-pilot: "ನಿಮ್ಮ ದೂರನ್ನು ಸಿದ್ಧಪಡಿಸಲ�
 
 ```bash
 git clone https://github.com/prasannasabhahit24/Project-Petition-Co-Pilot.git
-cd Project-Petition-Co-Pilot/Documents/petition-copilot/petition-copilot
+cd Project-Petition-Co-Pilot
 docker compose up --build
 ```
 
@@ -39,6 +39,8 @@ uvicorn app.main:app --reload --port 8000
 # frontend, port 5173 (proxies /api to :8000)
 cd frontend && npm install && npm run dev
 ```
+
+On Windows, `run_backend.bat` and `run_frontend.bat` in the project root start the two dev servers (after the installs above).
 
 PDF generation needs WeasyPrint's Pango/GTK libraries. These are installed in the Docker image but are usually missing on Windows, so use Docker for PDFs there. Everything else works natively.
 
@@ -188,6 +190,8 @@ Outside Docker on Windows, the 9 PDF-rendering tests fail because WeasyPrint's s
 ```
 docker-compose.yml          one command start
 .env.example                configuration template (copy to .env; .env is git-ignored)
+run_backend.bat             Windows: start the backend dev server (port 8000)
+run_frontend.bat            Windows: start the frontend dev server (port 5173)
 backend/app/
   main.py                   API endpoints and gates
   service.py                case logic: merge fields, follow-up questions, read-back, demo-mode extraction
