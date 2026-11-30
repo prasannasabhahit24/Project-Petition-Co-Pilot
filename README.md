@@ -40,6 +40,27 @@ docker compose up --build
 * **Saved petitions are stored on the server** (SQLite, the `petitions` volume) and the history has **no login**: anyone who can open the site can list, open and delete them. On a public host, either set `PETITION_DB=` (empty: saving and history off, cases then live only in the browser's local draft) or put the whole site behind authentication (for example your reverse proxy's basic auth or SSO).
 * Audio is never stored: each microphone utterance is sent to the backend once for the language check, decoded in memory and discarded.
 
+### Deploying online
+
+**Vercel (frontend) + Render (backend):** see **[docs/DEPLOYMENT_AND_PROJECT_REPORT.md](docs/DEPLOYMENT_AND_PROJECT_REPORT.md)**
+(`frontend/vercel.json`, `render.yaml`). The backend keeps the saved petitions on a Render persistent disk and is
+protected by an access code (`ACCESS_CODE`); the frontend finds it through `VITE_API_BASE`.
+
+**Alternative, one server:** [DEPLOY.md](DEPLOY.md): one Linux server with Docker, `docker-compose.prod.yml` adds Caddy in front (automatic HTTPS
+certificate, one password for the whole site because the saved petitions have no login of their own). The database
+stays in the `petitions` Docker volume across redeploys. Step-by-step instructions, checklist, updates and backups.
+
+### Installing it as an app (Android, PWA)
+
+The website is also an installable app (a Progressive Web App): the same site, no separate Android project. On Android Chrome the **⬇ Install app** button in the header shows Chrome's own install prompt; where the browser does not offer one it shows short instructions instead (Chrome menu ⋮ → *Install app* / *Add to Home screen*). Inside the installed app the button is hidden.
+
+* **HTTPS is required.** Browsers offer installation (and the microphone) only on `https://` or `localhost`. Serve the site from your own domain with a valid certificate (a TLS-terminating reverse proxy such as Caddy, Traefik or nginx with Let's Encrypt, or your hosting platform's HTTPS) in front of the frontend container. Opened over plain `http://` on another device, the install button explains why it cannot install.
+* Serve the app at the **root of its domain** (`https://your-domain/`): the manifest's `start_url` and `scope` are `/`, and the service worker is `/sw.js`.
+* The proxy must pass `/sw.js` and `/manifest.webmanifest` through unchanged; `frontend/nginx.conf` already serves them with `Cache-Control: no-cache` so installed apps pick up new versions, and the CSP already allows the same-origin worker and manifest.
+* **What is cached on the device:** only the app's own files (page, JS, CSS, icons, manifest). Everything under `/api/` (petitions, transcripts, voice recordings, PDFs, saved history) bypasses the service worker and is sent with `Cache-Control: no-store`. The app does **not** work offline: without the server it opens and says it cannot reach it.
+* **Updates:** the page is fetched network-first, so an online launch always runs the newest version against the current backend. A version installed while the app is open is announced with a *Reload* banner.
+* Icons are in `frontend/public/icons/` (192 / 512 px, plus maskable versions for Android's adaptive icons).
+
 ### Without Docker (development)
 
 ```bash
@@ -197,12 +218,13 @@ Two containers, no database. A case lives in the browser; a draft is kept in `lo
 
 ```bash
 docker compose run --rm backend python -m pytest -q     # or: cd backend && pip install -r requirements.txt && pytest
-cd frontend && npm test                                  # voice layer (Node's own test runner, no extra packages)
+cd frontend && npm test                                  # voice layer, installable app, API errors (Node's own test runner)
 ```
 
 **CI:** `.github/workflows/ci.yml` runs the backend tests, the frontend tests and build, and checks that the Docker setup builds, on every push and pull request. It needs no API key or secret.
 
 * `test_petitions.py`: saved petitions (create, update, list, delete, survives a new connection, invalid input, saving switched off).
+* `frontend/tests/pwa.test.mjs`: install button logic (browser prompt, dismissal, success only on `appinstalled`, installed-app detection), the service worker's rules (never caches `/api/` or POSTs, network-first page, offline page, old versions removed) and the manifest and icon sizes. `frontend/tests/api.test.mjs`: clear messages when the connection or the backend is down, timeouts.
 * `frontend/tests/speech.test.mjs`: recognition in the given language, no hang when the recording never starts, immediate cancel, errors reported not thrown, continuous listening restarts without losing text, nothing spoken unless asked, missing text-to-speech voice, yes / no in three languages. Browser speech APIs are replaced by fakes, so these test the app's handling, not the browser's recognition.
 
 All tests pass in Docker:
@@ -260,6 +282,7 @@ backend/app/
   validate.py               numbers, phones, ages, PIN codes, relations (code, not the model)
   samples.py                sample stories (one per document and language)
 backend/tests/              pytest suite (test_api, test_language, test_doclang)
-frontend/src/               App.jsx (flow) | speech.js (voice layer) | components.jsx | styles.css
+frontend/src/               App.jsx (flow) | speech.js (voice layer) | install.js (installable app) | components.jsx | styles.css
+frontend/public/            manifest.webmanifest, sw.js (service worker), icons/
 docs/                       architecture notes
 ```

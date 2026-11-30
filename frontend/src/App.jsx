@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { api, getJSON } from './api'
+import { api, getJSON, setAccessCode } from './api'
 import * as speech from './speech'
-import { FieldCard, Stepper } from './components.jsx'
+import { FieldCard, InstallButton, MicPanel, Stepper } from './components.jsx'
+import { micStateFromRecognition, micSupport, queryMic, requestMic, watchMic } from './mic'
+import { isStandalone, platform } from './install'
 
 const today = () => new Date().toISOString().slice(0, 10)
 const DRAFT_KEY = 'petition-copilot-draft'
@@ -39,6 +41,14 @@ function guessLang() {
 export default function App() {
   const [cfg, setCfg] = useState(null)
   const [fatal, setFatal] = useState('')
+  const [needAccess, setNeedAccess] = useState(null) // the server needs its access code: '' | 'wrong'
+  const [accessInput, setAccessInput] = useState('')
+  /** First request: the app's configuration. A server with an access code answers ACCESS_REQUIRED until it is given. */
+  function loadConfig(entered) {
+    getJSON('/config').then((c) => { setNeedAccess(null); setFatal(''); setCfg(c) }).catch((e) => {
+      if (e.code === 'ACCESS_REQUIRED') { setAccessCode(''); setNeedAccess(entered ? 'wrong' : '') } else setFatal(e.message)
+    })
+  }
   const [stage, setStage] = useState('setup') // setup | capture | readback | review
   const [setup, setSetup] = useState(defaultSetup)
 
@@ -112,17 +122,129 @@ export default function App() {
   const [saveState, setSaveState] = useState('') // '' | saving | saved | error
   const [history, setHistory] = useState(null) // list of saved petitions (setup screen)
   const [confirmDelete, setConfirmDelete] = useState(null) // id waiting for a second click on "Delete"
+  // microphone permission (see mic.js): 'checking' until the browser has said what it knows
+  const [micPerm, setMicPermState] = useState('checking')
+  const micPermRef = useRef('checking')
+  const setMicPerm = (st) => { micPermRef.current = st; setMicPermState(st) }
+  const [micAsking, setMicAsking] = useState(false) // the browser's permission request is open
+  const [appUpdated, setAppUpdated] = useState(false) // a newer version of the app is ready (used after a reload)
+  const [backNote, setBackNote] = useState(false) // installed app: the Android back gesture was pressed once in a case
 
   fieldsRef.current = fields
   storyRef.current = story
 
   // ------------------------------------------------------------------ boot
   useEffect(() => {
-    getJSON('/config').then(setCfg).catch((e) => setFatal(e.message))
+    loadConfig()
     try {
       const d = JSON.parse(localStorage.getItem(DRAFT_KEY) || 'null')
       if (d && ((d.fields && Object.keys(d.fields).length) || (d.story || '').trim())) setDraft(d)
     } catch { /* no draft */ }
+  }, [])
+
+  // Microphone permission. Read without asking (no dialog on page load), followed when it changes in the browser's
+  // settings, and read again whenever the app comes back to the foreground (Android: back from the system settings,
+  // or an installed app launched again, whose permission is not assumed to match the browser tab's).
+  const onMicRevokedRef = useRef(null)
+  onMicRevokedRef.current = () => { // permission taken away while in use: stop cleanly, never stuck "Listening"
+    if (contRef.current) { contRef.current.cancel(); contRef.current = null; setMicOn(false); setInterim('') }
+    speech.stopListening()
+  }
+  useEffect(() => {
+    const merge = (q) => {
+      const cur = micPermRef.current
+      // a device / service problem found when using it stays until a retry; "denied" always wins
+      if (q !== 'denied' && ['no-device', 'busy', 'service'].includes(cur)) return
+      if (q === 'prompt' && cur === 'dismissed') return
+      setMicPerm(q)
+      if (q === 'denied') onMicRevokedRef.current()
+    }
+    queryMic().then(merge)
+    const stop = watchMic(merge)
+    const onVisible = () => { if (document.visibilityState === 'visible') queryMic().then(merge) }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => { stop(); document.removeEventListener('visibilitychange', onVisible) }
+  }, [])
+
+  /** The browser's own microphone request (from a button press). Returns the new state. */
+  async function askForMic() {
+    setMicAsking(true)
+    const st = await requestMic()
+    setMicPerm(st)
+    setMicAsking(false)
+    return st
+  }
+
+  /** Every way into a case (Start, Resume draft, a saved petition) checks the microphone the same way: from
+   *  that button press, the browser's own request when it is not known to be allowed on THIS visit. Returning
+   *  users are not assumed to be allowed: browsers can forget a permission ("Allow this time", site data cleared,
+   *  settings changed, an installed app). Returns the state; the case opens whatever it is (typing always works). */
+  async function ensureMicForCase() {
+    if (!speech.speechSupported) return 'unsupported'
+    if (micPermRef.current === 'granted') return 'granted'
+    if (micSupport() !== 'ok') { setMicPerm(micSupport()); return micSupport() }
+    return askForMic()
+  }
+
+  /** A recognition error about the microphone: show the microphone panel (with Try again) instead of a notice.
+   *  True if it was such an error. */
+  async function noteMicError(e) {
+    const st = await micStateFromRecognition(e)
+    if (!st) return false
+    setMicPerm(st)
+    setNotice('')
+    return true
+  }
+
+  /** "Try again" / "Enable microphone" in the panel during a case: ask, and on success carry on listening. */
+  async function retryMic() {
+    const before = micPermRef.current
+    const st = await askForMic()
+    if (st !== 'granted') return
+    if (['prompt', 'unknown', 'checking'].includes(before)) return // just enabled: listening starts when asked
+    if (stage === 'capture') startMic()
+    else if (stage === 'readback') goReadback()
+  }
+
+  // a newer app version was installed by the service worker while this page was open
+  useEffect(() => {
+    const on = () => setAppUpdated(true)
+    window.addEventListener('petition-app-updated', on)
+    return () => window.removeEventListener('petition-app-updated', on)
+  }, [])
+
+  // Installed app (no browser back button): the Android back gesture would close the app in the middle of a
+  // petition. Inside a case the first back press only says how to leave; a second one leaves as usual.
+  const inCase = stage !== 'setup'
+  useEffect(() => {
+    if (!inCase || !isStandalone()) return undefined
+    window.history.pushState({ petitionCase: true }, '')
+    const onPop = () => setBackNote(true) // the extra entry is used up: the next back press leaves the app
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [inCase])
+  useEffect(() => {
+    if (!backNote) return undefined
+    const t = setTimeout(() => setBackNote(false), 6000)
+    return () => clearTimeout(t)
+  }, [backNote])
+
+  // Android: when the app goes to the background (home button, a call, the screen turns off) Chrome stops speech
+  // recognition and the microphone. Stop cleanly instead of failing or restarting there: what was heard stays in
+  // the text box, a waiting question offers typing / "Listen again", and the read-back keeps its buttons.
+  const onHiddenRef = useRef(null)
+  onHiddenRef.current = () => {
+    speech.cancelSpeech()
+    if (contRef.current) { contRef.current.cancel(); contRef.current = null; setMicOn(false); setInterim('') }
+    if (answerRef.current && !typeBox) interrupt('type')
+    else if (stage === 'readback') cancelRun()
+    speech.stopListening()
+  }
+  useEffect(() => {
+    if (platform() !== 'android') return undefined
+    const on = () => { if (document.visibilityState === 'hidden' && onHiddenRef.current) onHiddenRef.current() }
+    document.addEventListener('visibilitychange', on)
+    return () => document.removeEventListener('visibilitychange', on)
   }, [])
 
   // keep a local draft so a refresh or a dropped connection does not lose the case
@@ -274,12 +396,19 @@ export default function App() {
     return text ? { ...q, text, label: f ? f.label[l] : q.label, ack: null } : q
   }
   const spec0 = () => (cfg && curRef.current.docType ? cfg.doc_types[curRef.current.docType] : null)
+  /** "name" | "phone" | ... for a field key of the current document, else null (the story, read-back replies). */
+  const fieldTypeOf = (key) => {
+    const f = key && spec0() && spec0().fields.find((x) => x.key === key)
+    return f ? f.type : null
+  }
 
   /** Which language was this microphone utterance in? r = {text, confidence, lang, audio} from the recogniser.
    *  Returns the utterance to use: r itself, or r transcribed again in the detected language (the conversation
    *  then continues in it), or {repeat: messageKey} when it must be said again. Never passes on wrong-language
-   *  text: the browser returns Kannada heard by an English recogniser as confident English words. */
-  async function checkSpokenLang(r, token) {
+   *  text: the browser returns Kannada heard by an English recogniser as confident English words.
+   *  fieldKey: the field this utterance answers. A name or a phone number is the same in every language: it never
+   *  switches the conversation language and is never asked again because it "does not sound English". */
+  async function checkSpokenLang(r, token, fieldKey) {
     if (!voiceCheck() || !(r.audio || (r.text || '').trim())) return r
     // the recogniser reports its BCP-47 tag ("kn-IN"); the API speaks the app's language keys ("kn")
     const recLang = Object.keys(cfg.speech_lang).find((k) => cfg.speech_lang[k] === r.lang) || String(r.lang).slice(0, 2)
@@ -288,13 +417,14 @@ export default function App() {
       v = await getJSON('/voice/language', {
         // only the start of a long recording is sent: the server judges the first 30 s of speech
         audio_b64: r.audio ? await speech.blobToBase64(r.audio.head || r.audio) : '', recognizer_language: recLang, transcript: r.text || '',
-        stt_confidence: r.confidence ?? null, preferred_language: preferredLang(),
+        stt_confidence: r.confidence ?? null, preferred_language: preferredLang(), field_type: fieldTypeOf(fieldKey),
       }, undefined, { timeoutMs: VOICE_CHECK_TIMEOUT_MS })
     } catch { return r } // the check is best effort (also on a timeout): without it the recogniser's text is used as before
     if (token != null && token !== runRef.current) return null
     if (v.action === 'keep') {
       if (v.available && v.language) setLangNote(`Voice: ${cfg.langs[v.language]}`)
-      if (v.available && v.language === recLang) switchLang(recLang, true) // heard in the voice: no longer a guess
+      const neutral = ['name', 'phone', 'number'].includes(fieldTypeOf(fieldKey)) // says nothing about the language
+      if (v.available && v.language === recLang && !neutral) switchLang(recLang, true) // heard in the voice: no longer a guess
       return r
     }
     if (v.action === 'unclear') {
@@ -470,14 +600,15 @@ export default function App() {
         if (token !== runRef.current) return null
         if (interruptRef.current) break
         if (['not-allowed', 'service-not-allowed', 'network', 'audio-capture', 'language-not-supported'].includes(r.error)) {
-          setNotice(micErrorText(r.error)) // listening again would fail the same way: type the answer instead
+          // listening again would fail the same way: type the answer instead (microphone problems: with Try again)
+          if (!(await noteMicError(r.error))) setNotice(micErrorText(r.error))
           break
         }
         let again = 'repeat'
         if ((r.audio && r.error === 'no-speech') || r.text) { // which language was it? (the browser cannot tell)
           const before = curRef.current.lang
           setQStatus('checking')
-          const c = await checkSpokenLang(r, token)
+          const c = await checkSpokenLang(r, token, q.key)
           if (token !== runRef.current || !c) return null
           if (interruptRef.current) break
           if (curRef.current.lang !== before) { q = inCurrentLang(q); setQuestion(q) } // ask on in the new language
@@ -507,10 +638,11 @@ export default function App() {
     setHeard('')
     setQStatus('starting')
     let r = await hear(null, { onInterim: setHeard, onStart: readyFor(null, setQStatus), capture: voiceCheck() }, false)
+    if (await noteMicError(r.error)) { setQStatus('typing'); return }
     let again = 'repeat'
     if ((r.audio && r.error === 'no-speech') || r.text) {
       setQStatus('checking')
-      const c = await checkSpokenLang(r, null)
+      const c = await checkSpokenLang(r, null, question && question.key)
       if (c && c.repeat) { again = c.repeat; r = {} } else if (c) r = c
       setQuestion((q) => (q ? inCurrentLang(q) : q))
     }
@@ -620,6 +752,10 @@ export default function App() {
   // ------------------------------------------------------------------ story microphone
   async function startMic(again) {
     if (!speech.speechSupported) { setNotice('Voice input needs Chrome or Edge. You can type or paste the citizen\'s words instead.'); return }
+    if (micPermRef.current !== 'granted') { // not known to be allowed: the browser's own request first
+      if (micSupport() !== 'ok') { setMicPerm(micSupport()); return }
+      if ((await askForMic()) !== 'granted') return // the panel explains what to do; typing still works
+    }
     setNotice('')
     micConfRef.current = null
     if (again !== true) micRetryRef.current = 0
@@ -642,10 +778,10 @@ export default function App() {
         if (conf != null) micConfRef.current = micConfRef.current == null ? conf : Math.min(micConfRef.current, conf)
       },
       onInterim: setInterim,
-      onError: (e) => {
+      onError: async (e) => {
         if (contRef.current === c) contRef.current = null
         setMicOn(false)
-        setNotice(micErrorText(e))
+        if (!(await noteMicError(e))) setNotice(micErrorText(e))
       },
       onEnd: () => { setMicOn(false); setInterim('') },
       onSilence: () => stopMicAndProcess(), // the citizen paused after speaking: they are done
@@ -670,7 +806,8 @@ export default function App() {
     if (voiceCheck() && (audio || freshOf(text).trim())) { // which language was it? Never use wrong-language text
       const fresh = freshOf(text)
       setBusy('Checking the language…')
-      const res = await checkSpokenLang({ text: fresh.trim(), confidence: micConfRef.current, lang: c.lang, audio }, null)
+      const pendingKey = answerRef.current && !answerRef.current.choice ? answerRef.current.key : null // answering a question
+      const res = await checkSpokenLang({ text: fresh.trim(), confidence: micConfRef.current, lang: c.lang, audio }, null, pendingKey)
       setBusy('')
       if (res && (res.repeat || res.switched)) {
         const keep = done ? done.trimEnd() : ''
@@ -752,6 +889,7 @@ export default function App() {
     const r = await listenChecked(token)
     if (token !== runRef.current) return
     if (!r.text) {
+      if (await noteMicError(r.error)) { setRbStatus(''); return } // the panel offers Try again; the buttons stay
       if (tries < 1 && r.error !== 'not-allowed') {
         setRepeatMsg(msg(r.error === 'language' ? 'lang_unclear' : 'repeat')) // shown, not spoken
         return listenForConfirmation(token, tries + 1)
@@ -894,7 +1032,10 @@ export default function App() {
   }
 
   // ------------------------------------------------------------------ navigation
-  function startCase() {
+  async function startCase() {
+    // The Start press is the user action browsers require for the permission request: ask now if it is not
+    // known to be allowed. Whatever the answer, the case opens (typing always works) and nothing listens unasked.
+    const mic = await ensureMicForCase()
     const lang = setup.spoken === 'auto' ? guessLang() : setup.spoken
     docLangFollowsRef.current = setup.docLang === 'auto'
     setCur({ lang, docType: setup.docType === 'auto' ? null : setup.docType, docLang: setup.docLang === 'auto' ? lang : setup.docLang })
@@ -904,7 +1045,7 @@ export default function App() {
     setLangConfirm(null)
     setStage('capture')
     setNotice('')
-    if (speech.speechSupported) startMic() // voice-first: the citizen just starts talking
+    if (speech.speechSupported && mic === 'granted') startMic() // voice-first: the citizen just starts talking
   }
 
   function newCase() {
@@ -924,7 +1065,8 @@ export default function App() {
     setStage('setup')
   }
 
-  function resumeDraft() {
+  async function resumeDraft() {
+    await ensureMicForCase() // a returning user: the same microphone check as a new case (nothing starts listening)
     const s = { ...defaultSetup, ...draft.setup }
     setSetup(s)
     const lang = s.spoken === 'auto' ? guessLang() : s.spoken
@@ -954,7 +1096,9 @@ export default function App() {
     petitionIdRef.current = p.id
     loadedRef.current = JSON.stringify({ ...d, docFields: d.docFields || {}, docNotes: d.docNotes || {} })
     // a confirmed document reopens in the review (the writer approves it again before a new PDF)
-    setStage(d.stage === 'review' && d.docFields && Object.keys(d.docFields).length ? 'review' : 'capture')
+    const toReview = d.stage === 'review' && d.docFields && Object.keys(d.docFields).length
+    setStage(toReview ? 'review' : 'capture')
+    if (!toReview) await ensureMicForCase() // back in the conversation: the microphone is checked for this visit
   }
 
   async function deletePetition(id) {
@@ -973,8 +1117,34 @@ export default function App() {
     </button>
   ) : null)
 
-  if (fatal) return <div className="center"><div className="card"><h2>Cannot reach the server</h2><p>{fatal}</p><p className="hint">Is the backend container running? Try <code>docker compose up</code>.</p></div></div>
-  if (!cfg) return <div className="center">Loading…</div>
+  if (needAccess !== null) { // the server is protected by an access code: asked once, kept on this device
+    const submit = (e) => { e.preventDefault(); if (accessInput.trim()) { setAccessCode(accessInput.trim()); loadConfig(true) } }
+    return (
+      <div className="center"><form className="card" onSubmit={submit} data-testid="access">
+        <h2>Petition Co-Pilot</h2>
+        <p>Enter the access code you were given. It protects the saved petitions, which contain personal details.</p>
+        <input type="password" autoComplete="current-password" value={accessInput} onChange={(e) => setAccessInput(e.target.value)}
+          aria-label="Access code" data-testid="access-code" />
+        {needAccess === 'wrong' && <p className="msg err" role="alert">That access code is not right.</p>}
+        <div className="row"><button className="btn primary" disabled={!accessInput.trim()} data-testid="access-submit">Continue</button></div>
+      </form></div>
+    )
+  }
+  if (fatal) {
+    const local = ['localhost', '127.0.0.1'].includes(window.location.hostname)
+    return (
+      <div className="center"><div className="card" data-testid="fatal"><h2>Cannot reach the Petition Co-Pilot server</h2>
+        <p>{typeof navigator !== 'undefined' && navigator.onLine === false
+          ? 'This device is offline. Petition Co-Pilot needs a connection to its server to understand speech and prepare documents.'
+          : fatal}</p>
+        {local && <p className="hint">Is the backend container running? Try <code>docker compose up</code>.</p>}
+        <button type="button" className="btn primary" onClick={() => window.location.reload()}>Try again</button>
+      </div></div>
+    )
+  }
+  if (!cfg) { // same as the page's own loading screen (index.html), so the app launch does not flicker
+    return <div className="boot" role="status"><img src="/icons/icon-192.png" width="72" height="72" alt="" /><b>Petition Co-Pilot</b><span>Loading…</span></div>
+  }
 
   const demo = cfg.mode === 'demo'
   const fieldList = spec ? spec.fields : []
@@ -989,12 +1159,21 @@ export default function App() {
         <span className={`mode ${demo ? 'demo' : 'live'}`} title={demo ? 'Runs fully on this computer: no API key or internet AI service needed' : 'Optional OpenAI extraction is active'}>
           {demo ? 'Local mode · no API key needed' : `Live AI · ${cfg.model}`}
         </span>
+        <InstallButton />
       </header>
       {busy && <div className="busy" role="status"><span className="spin" />{busy}</div>}
 
       <main>
         {demo && stage !== 'setup' && (
           <div className="banner info">Local mode: everything runs on this computer, with no API key. Language and document type are detected, the details the co-pilot recognises are filled in, and the rest is asked as questions. Values it cannot translate into the document language are marked for the writer to rewrite. (An OpenAI key is optional and only adds free-form extraction and translation.)</div>
+        )}
+        {(stage === 'capture' || stage === 'readback') && speech.speechSupported && <MicPanel state={micPerm} busy={micAsking} onRequest={retryMic} inCase />}
+        {appUpdated && (
+          <div className="banner info" role="status" data-testid="app-updated">A new version of Petition Co-Pilot is ready. Reload to use it{stage === 'setup' ? '' : ' when this petition is finished'}.
+            <button type="button" className="btn small" onClick={() => window.location.reload()}>Reload</button></div>
+        )}
+        {backNote && (
+          <div className="banner warn" role="status" data-testid="back-note">Press back again to close the app. To start another petition use “← New case” at the bottom. What was entered is kept on this device.</div>
         )}
         {!speech.speechSupported && <div className="banner warn">Voice input needs Chrome or Edge. You can still type, paste text, or use the sample stories.</div>}
         {voiceNote && <div className="banner warn">{voiceNote}</div>}
@@ -1100,7 +1279,8 @@ export default function App() {
               <input type="checkbox" checked={setup.consent} onChange={(e) => setSetup({ ...setup, consent: e.target.checked })} data-testid="consent" />
               <span>{consentLangs.map((l) => <span key={l} lang={l} className="consent-line">{cfg.messages.consent[l]}</span>)}</span>
             </label>
-            <button className="btn primary big" disabled={!setup.consent} onClick={startCase} data-testid="start">
+            {speech.speechSupported && <MicPanel state={micPerm} busy={micAsking} onRequest={askForMic} />}
+            <button className="btn primary big" disabled={!setup.consent || micAsking} onClick={startCase} data-testid="start">
               Start
             </button>
           </section>

@@ -1,0 +1,33 @@
+# Public entry point for Petition Co-Pilot (used by docker-compose.prod.yml).
+#
+# * HTTPS: Caddy gets and renews a Let's Encrypt certificate for SITE_ADDRESS by itself (ports 80 and 443 must
+#   reach this server and the domain's DNS must point to it). The microphone and app installation need HTTPS.
+# * Password: the saved petitions (names, phone numbers, addresses) have no login of their own, so the whole site
+#   is behind HTTP basic auth. Only the files Chrome needs to offer "Install app" are public: the manifest, the
+#   icons and the service worker. They contain no data.
+
+{$SITE_ADDRESS} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+
+	@pwa path /manifest.webmanifest /sw.js /icons/*
+	handle @pwa {
+		reverse_proxy frontend:80
+	}
+
+	handle {
+		basic_auth {
+			{$BASIC_AUTH_USER} {$BASIC_AUTH_HASH}
+		}
+		reverse_proxy frontend:80
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}

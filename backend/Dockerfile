@@ -34,9 +34,13 @@ RUN mkdir -p /srv/models /srv/data && chown app /srv/models /srv/data \
 
 COPY --chown=app app ./app
 COPY --chown=app tests ./tests
-USER app
+# Starts as root only to give the app user its database folder (a platform disk may be mounted root-owned), then
+# runs the app as "app" (see docker-entrypoint.sh). The CR strip guards against Windows line endings.
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN sed -i 's/$//' /usr/local/bin/docker-entrypoint.sh && chmod 755 /usr/local/bin/docker-entrypoint.sh
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 EXPOSE 8000
-# Only nginx (the frontend container) talks to this port; it is not published by docker-compose.yml.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]
+# Port 8000 (docker compose: only nginx talks to it), or $PORT where the platform sets one (Render).
+ENTRYPOINT ["docker-entrypoint.sh"]
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips '*'"]

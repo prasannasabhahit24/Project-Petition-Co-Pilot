@@ -55,5 +55,11 @@ VOICE_LID_MIN_SECONDS = float(os.getenv("VOICE_LID_MIN_SECONDS", "1.0"))  # shor
 # Browsers reach the API through the same origin (nginx in Docker, the Vite proxy in development), so CORS is
 # only needed if another site calls the API directly. Comma-separated origins; "*" allows any (not recommended
 # for public hosting). Default: the two local development origins.
+# Access code for the whole API (public hosting, where the frontend and the backend are on different sites and
+# no proxy password can sit in front of both). Set: every /api request except the plain health check must carry it
+# in the X-Access-Code header; the app asks for it once. Empty (default): no code, as on one's own computer.
+# The saved petitions hold personal details and have no other login, so never host the API publicly without it.
+ACCESS_CODE = os.getenv("ACCESS_CODE", "").strip()
+
 CORS_ORIGINS = [o.strip() for o in (os.getenv("CORS_ORIGINS", "") or "http://localhost:5173,http://localhost:3000")
                 .split(",") if o.strip()]

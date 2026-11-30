@@ -296,6 +296,18 @@ MESSAGES = {
         hi="माफ़ कीजिए, मैं ठीक से समझ नहीं पाया। मैं फिर से पूछता हूँ।",
         kn="ಕ್ಷಮಿಸಿ, ನನಗೆ ಸರಿಯಾಗಿ ಅರ್ಥವಾಗಲಿಲ್ಲ. ಮತ್ತೊಮ್ಮೆ ಕೇಳುತ್ತೇನೆ.",
     ),
+    # the same, for a name: say it again slowly, or spell it
+    "clarify_name": dict(
+        en="Sorry, I did not catch the name clearly. Please say it again slowly, or spell it letter by letter.",
+        hi="माफ़ कीजिए, नाम ठीक से समझ नहीं आया। कृपया धीरे-धीरे फिर से बताइए, या अक्षर-अक्षर करके बोलिए।",
+        kn="ಕ್ಷಮಿಸಿ, ಹೆಸರು ಸರಿಯಾಗಿ ಕೇಳಿಸಲಿಲ್ಲ. ದಯವಿಟ್ಟು ನಿಧಾನವಾಗಿ ಮತ್ತೊಮ್ಮೆ ಹೇಳಿ, ಅಥವಾ ಒಂದೊಂದೇ ಅಕ್ಷರ ಹೇಳಿ.",
+    ),
+    # the same, for a number: every digit, one by one (never completed or guessed)
+    "clarify_number": dict(
+        en="Sorry, I did not get the full number. Please say all the digits again, one by one.",
+        hi="माफ़ कीजिए, पूरा नंबर समझ नहीं आया। कृपया सभी अंक फिर से एक-एक करके बोलिए।",
+        kn="ಕ್ಷಮಿಸಿ, ಪೂರ್ತಿ ಸಂಖ್ಯೆ ಸಿಗಲಿಲ್ಲ. ದಯವಿಟ್ಟು ಎಲ್ಲಾ ಅಂಕಿಗಳನ್ನು ಒಂದೊಂದಾಗಿ ಮತ್ತೊಮ್ಮೆ ಹೇಳಿ.",
+    ),
     "start_prompt": dict(
         en="Please tell me, in your own words, what you need.",
         hi="कृपया अपनी भाषा में बताइए कि आपको क्या चाहिए।",

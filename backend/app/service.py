@@ -105,11 +105,28 @@ _REL_CODE = {"son": "S/o", "daughter": "D/o", "wife": "W/o", "husband": "W/o",
 # Lead-ins around a bare answer: "It is Ravi K." -> "Ravi K", "रवि के है" -> "रवि के", "ರವಿ ಕೆ ಆಗಿದೆ" -> "ರವಿ ಕೆ".
 _LEAD_IN = re.compile(r"^(?:(?:it\s+is|it's|its|that\s+is|that's|this\s+is|the\s+name\s+is|"
                       r"my\s+(?:full\s+)?name\s+is|(?:full\s+)?name\s+is|i\s+am|i'm|yes,?|"
-                      r"मेरा\s+(?:पूरा\s+)?नाम|ನನ್ನ\s+(?:ಪೂರ್ಣ\s+)?ಹೆಸರು)\s+)+", re.I)
+                      r"मेरा\s+(?:पूरा\s+)?नाम|ನನ್ನ\s+(?:ಪೂರ್ಣ\s+)?ಹೆಸರು|मैं|मै|ನಾನು|main|naanu|nanu)\s+)+", re.I)
 # a name answer ends where the next clause starts: "Ravi Kumar, son of Mohan Kumar", "रवि कुमार है, मैं ..."
 _NAME_END = re.compile(r"[,;।]|\s+(?:son\s+of|daughter\s+of|wife\s+of|[sdw]/o)\b", re.I)
 _NAME_END_AFTER_LEAD_IN = re.compile(r"\s+(?:and|but)\b", re.I)  # only after "my name is ...": not a guess
-_TRAIL = re.compile(r"\s*(?:है|हैं|ಆಗಿದೆ|ಎಂದು\s+ಇದೆ|ಇದೆ)?\s*[.।!?]*\s*$")
+_TRAIL = re.compile(r"\s*(?:है|हैं|हूँ|हूं|ಆಗಿದೆ|ಎಂದು\s+ಇದೆ|ಇದೆ|ಅಂತ|ಅಂತಾ|ಎಂದು)?\s*[.।!?]*\s*$")
+# a respectful word after a name is not part of it: "रवि कुमार जी", "ರವಿ ಕುಮಾರ್ ಅವರು", "Ravi ji"
+_HONORIFIC_AFTER = re.compile(r"\s+(?:जी|ji|ಅವರು)\s*[.।!?]*\s*$", re.I)
+
+
+def _spelled(name: str) -> str:
+    """A name spelled letter by letter ("R A V I", "R. A. V. I.") -> "Ravi". Said and then spelled
+    ("Ravi, R A V I"): the spelling. Anything else is returned as it is."""
+    toks = [t for t in re.split(r"[\s,.\-]+", name) if t]
+    letters = []
+    for t in reversed(toks):  # the trailing letter-by-letter part
+        if len(t) == 1 and t.isalpha() and t.isascii():
+            letters.insert(0, t)
+        else:
+            break
+    if len(letters) < 2:
+        return name
+    return "".join(letters).capitalize()
 
 
 # "the name is different" describes the problem; it is not a name
@@ -229,6 +246,8 @@ def demo_story_fields(doc_type: str, text: str, existing: Optional[dict[str, Opt
         found["age"] = v
     if "phone" in keys and (m := _PHONE_RE.search(t)):
         found["phone"] = m.group(1)
+    elif "phone" in keys and len(valid := [r for r in number_runs(rest) if _valid_phone(r)]) == 1:
+        found["phone"] = valid[0]  # said digit by digit, in any of the three languages
     if "address" in keys and (v := _first(_ADDR_RES, t)) and len(v.split()) <= 20:
         found["address"] = v
     if "residing_since" in keys and (v := _first(_SINCE_RES, t)):
@@ -258,24 +277,37 @@ def _relation_code(text: str) -> Optional[str]:
 
 def _bare(text: str) -> str:
     """A short answer without its lead-in: "It is Ravi K." -> "Ravi K"."""
-    return _TRAIL.sub("", _LEAD_IN.sub("", text.strip())).strip(" ,")
+    return _TRAIL.sub("", _HONORIFIC_AFTER.sub("", _TRAIL.sub("", _LEAD_IN.sub("", text.strip())))).strip(" ,")
 
 
 # Numbers said as words. Recognisers usually write digits, but a phone number said digit by digit often comes back
 # as words ("nine eight double four ..."), and an age sometimes does ("forty two").
+# Each language's own words, the English digit words as a Hindi / Kannada recogniser writes them ("ज़ीरो", "ನೈನ್":
+# people often say phone digits in English whatever language they speak), and romanised Hindi / Kannada (what an
+# English recogniser writes for them).
 _DIGIT_WORDS = {
     "zero": 0, "oh": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
     "nine": 9,
-    "शून्य": 0, "एक": 1, "दो": 2, "तीन": 3, "चार": 4, "पांच": 5, "पाँच": 5, "छह": 6, "छः": 6, "छे": 6, "सात": 7,
-    "आठ": 8, "नौ": 9,
-    "ಸೊನ್ನೆ": 0, "ಒಂದು": 1, "ಎರಡು": 2, "ಮೂರು": 3, "ನಾಲ್ಕು": 4, "ಐದು": 5, "ಆರು": 6, "ಏಳು": 7, "ಎಂಟು": 8,
-    "ಒಂಬತ್ತು": 9,
+    "शून्य": 0, "एक": 1, "दो": 2, "तीन": 3, "चार": 4, "पांच": 5, "पाँच": 5, "छह": 6, "छः": 6, "छे": 6, "छै": 6,
+    "सात": 7, "आठ": 8, "नौ": 9,
+    "ज़ीरो": 0, "जीरो": 0, "वन": 1, "टू": 2, "थ्री": 3, "फोर": 4, "फ़ोर": 4, "फाइव": 5, "फ़ाइव": 5, "सिक्स": 6,
+    "सेवन": 7, "एट": 8, "एइट": 8, "नाइन": 9,
+    "ಸೊನ್ನೆ": 0, "ಶೂನ್ಯ": 0, "ಒಂದು": 1, "ಎರಡು": 2, "ಮೂರು": 3, "ನಾಲ್ಕು": 4, "ಐದು": 5, "ಆರು": 6, "ಏಳು": 7, "ಎಂಟು": 8,
+    "ಒಂಬತ್ತು": 9, "ಒಂಭತ್ತು": 9,
+    "ಜೀರೋ": 0, "ಝೀರೋ": 0, "ಒನ್": 1, "ಟೂ": 2, "ತ್ರೀ": 3, "ಥ್ರೀ": 3, "ಫೋರ್": 4, "ಫೈವ್": 5, "ಸಿಕ್ಸ್": 6, "ಸೆವೆನ್": 7,
+    "ಸೆವನ್": 7, "ಎಯ್ಟ್": 8, "ಏಟ್": 8, "ಎಟ್": 8, "ನೈನ್": 9,
+    "shunya": 0, "sunya": 0, "ek": 1, "do": 2, "teen": 3, "char": 4, "chaar": 4, "paanch": 5, "panch": 5,
+    "chhe": 6, "chhah": 6, "che": 6, "saat": 7, "sat": 7, "aath": 8, "ath": 8, "nau": 9,
+    "sonne": 0, "ondu": 1, "eradu": 2, "yeradu": 2, "mooru": 3, "muru": 3, "naalku": 4, "nalku": 4, "aidu": 5,
+    "aidhu": 5, "aaru": 6, "aru": 6, "elu": 7, "yelu": 7, "entu": 8, "ombattu": 9, "ombhattu": 9,
 }
+# Also ordinary English words: they count as a digit only next to another number ("do" in "I do not know" is not 2)
+_WEAK_DIGIT_WORDS = {"oh", "do", "teen", "sat", "che", "ath", "aru"}
 _TEENS = {"ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
           "seventeen": 17, "eighteen": 18, "nineteen": 19}
 _TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80,
          "ninety": 90}
-_REPEAT = {"double": 2, "triple": 3, "दबल": 2, "डबल": 2, "ಡಬಲ್": 2}
+_REPEAT = {"double": 2, "triple": 3, "dabal": 2, "दबल": 2, "डबल": 2, "ट्रिपल": 3, "ಡಬಲ್": 2, "ಟ್ರಿಪಲ್": 3}
 
 
 def spoken_digits(text: str) -> str:
@@ -322,12 +354,91 @@ def spoken_digits(text: str) -> str:
     return "".join(out).strip()
 
 
+def number_runs(text: str) -> list[str]:
+    """The groups of digits in what was said, digits and number words alike, in order. A group is broken by any
+    other word, so "nine eight four four five <unclear word> six seven eight nine zero" is two groups: a word that
+    could not be read never just disappears from the middle of a phone number. "+91 98445 67890" is one group."""
+    runs: list[str] = []
+    cur: list[str] = []
+    weak_only = True
+    tens: Optional[int] = None
+    rep = 1
+
+    def close():
+        nonlocal cur, weak_only, tens
+        if tens is not None:
+            cur.append(str(tens))
+        if cur and not (weak_only and len(cur) == 1):  # a lone "do" / "oh" is an ordinary word
+            runs.append("".join(cur))
+        cur, weak_only, tens = [], True, None
+
+    for tok in re.split(r"[\s,]+|(?<=\S)-(?=\S)", ascii_digits(text)):
+        w = tok.strip().lower().strip(".;:!?।()\"'")
+        if not w:
+            continue
+        if w.lstrip("+").isdigit():
+            if tens is not None:
+                cur.append(str(tens))
+                tens = None
+            cur.append(w.lstrip("+"))
+            weak_only = False
+        elif w in _REPEAT:
+            rep = _REPEAT[w]
+        elif w in _DIGIT_WORDS:
+            d = _DIGIT_WORDS[w]
+            if tens is not None and rep == 1 and d:  # "forty two"
+                cur.append(str(tens + d))
+                tens = None
+            else:
+                if tens is not None:
+                    cur.append(str(tens))
+                    tens = None
+                cur.append(str(d) * rep)
+            rep = 1
+            weak_only = weak_only and w in _WEAK_DIGIT_WORDS
+        elif w in _TENS or w in _TEENS:
+            if tens is not None:
+                cur.append(str(tens))
+            tens = _TENS.get(w) or _TEENS.get(w)
+            if w in _TEENS:
+                cur.append(str(tens))
+                tens = None
+            weak_only = False
+        else:
+            close()
+            rep = 1
+    close()
+    return runs
+
+
+def _valid_phone(d: str) -> bool:
+    return not validate_field("phone", d)[1]
+
+
+def phone_from_speech(text: str) -> Optional[str]:
+    """The phone number in an answer, as digits, or None when it cannot be told for certain (nothing said as a
+    number, or several separate groups of digits, none of which alone is a valid mobile number). Never joins
+    groups across a word it could not read, and never fills in a digit."""
+    runs = number_runs(text)
+    if len(runs) == 1:
+        return runs[0]  # validation flags it if it is not a full mobile number
+    valid = [r for r in runs if _valid_phone(r)]
+    return valid[0] if len(valid) == 1 else None  # "98445 67890, and I am 42": the one valid number
+
+
 def _demo_answer(doc_type: str, focus: str, text: str, existing: dict[str, Optional[str]]) -> list[dict]:
     """The citizen answered the question about `focus`. The reply may also carry other details: they are filled
     too (but never over a value that is already there; extract() enforces that). If the reply does not clearly
     give the asked value, the asked field is left empty so the question is asked again instead of guessed."""
     ftype = FIELDS[focus]["type"]
-    if ftype in ("number", "phone"):
+    if ftype == "phone":  # read as a number whatever the conversation language, never as words
+        phone = phone_from_speech(text)
+        extra = {f["key"]: f["value"] for f in demo_story_fields(doc_type, text, existing, focus)
+                 if f["key"] not in ("subject", "request_details", focus)}
+        out = [{"key": focus, "value": phone, "confidence": 0.9, "source_quote": text}] if phone else []
+        return out + [{"key": k, "value": v, "confidence": 0.7, "source_quote": v if v in text else None}
+                      for k, v in extra.items() if not existing.get(k)]
+    if ftype == "number":
         text = spoken_digits(text)
     extra = {f["key"]: f["value"] for f in demo_story_fields(doc_type, text, existing, focus)
              if f["key"] not in ("subject", "request_details") or f["key"] == focus}
@@ -341,14 +452,14 @@ def _demo_answer(doc_type: str, focus: str, text: str, existing: dict[str, Optio
             head = _NAME_END.split(rest, 1)[0]
             if rest != said:  # "my name is Ravi Kumar and I live in ..."
                 head = _NAME_END_AFTER_LEAD_IN.split(head, 1)[0]
-            bare = _bare(head)
+            bare = _spelled(_bare(head))
             # a long sentence is not a name, and names have no digits ("I am 42 years old" to "your name?"):
             # leave it empty and ask again rather than store a wrong value
             value = bare if bare and len(bare.split()) <= 5 and not re.search(r"\d", bare) else None
         elif focus in ("document_a", "document_b"):
             m = _DOC_ANY.search(text)
             value = m.group(0).strip() if m else _bare(text)
-        elif ftype in ("text", "number", "phone"):
+        elif ftype in ("text", "number"):
             value = _bare(text) or text
         else:  # address, longtext: as said
             value = text
@@ -408,6 +519,34 @@ def _demo_extract(req: ExtractRequest) -> tuple[list[dict], Optional[str]]:
             "phone, address, names on documents, father / husband, the problem in the citizen's own words). "
             "Anything else is asked as a question.")
     return [], None
+
+
+# --------------------------------------------------------------------------- personal details stay as said
+_ZW = re.compile(r"[​-‍﻿]")  # zero-width joiners (Kannada / Hindi typing)
+
+
+def _norm_text(s: str) -> str:
+    s = _ZW.sub("", s or "").casefold()
+    s = regex.sub(r"[^\w\s\p{M}]", " ", s)  # punctuation; Indic vowel signs and viramas (\p{M}) are kept
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def grounded(ftype: str, value: Optional[str], utterance: str) -> bool:
+    """Is this value really in what the citizen said? Checked for names and phone numbers from the AI model:
+    a name must appear in the transcript as it was said (same words, same script: never translated or
+    transliterated, never a guessed alternative), spelled letter by letter included; a phone number's digits must
+    all have been said, in digits or number words of any of the three languages (none added). Other fields are
+    reworded by design and not checked here."""
+    if not value:
+        return False
+    if ftype == "name":
+        v, u = _norm_text(value), _norm_text(utterance)
+        return bool(v) and (v in u or v.replace(" ", "") in u.replace(" ", ""))
+    if ftype == "phone":
+        d = re.sub(r"\D", "", ascii_digits(value))
+        # within ONE group of digits that was said: a number joined across an unclear word does not count
+        return bool(d) and any(d in run for run in number_runs(utterance))
+    return True
 
 
 # --------------------------------------------------------------------------- field maintenance
@@ -506,9 +645,13 @@ def extract(req: ExtractRequest) -> FieldsResponse:
 
     updated: list[str] = []
     stt_low = req.stt_confidence is not None and req.stt_confidence < config.STT_LOW_CONFIDENCE
+    from_model = llm.available() and not notice  # the local extraction takes values from the words themselves
     for item in found:
         k = item["key"]
         if k not in fields:
+            continue
+        if from_model and not grounded(FIELDS[k]["type"], item["value"], req.utterance):
+            log.info("extraction: %s not taken, it is not in what was said", k)
             continue
         st = fields[k]
         if st.locked:  # the writer's edit always wins
@@ -540,7 +683,9 @@ def extract(req: ExtractRequest) -> FieldsResponse:
     elif skipped:
         ack = MESSAGES["skipped"][lang]
     elif focus_open:
-        ack = MESSAGES["clarify"][lang]
+        ftype = FIELDS[req.focus_field]["type"]
+        ack = MESSAGES["clarify_name" if ftype == "name" else
+                       "clarify_number" if ftype in ("phone", "number") else "clarify"][lang]
     elif req.mode == "answer" and updated:
         ack = ACKS[lang][req.followups_done % len(ACKS[lang])]
     else:

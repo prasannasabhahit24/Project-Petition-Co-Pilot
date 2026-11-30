@@ -363,8 +363,10 @@ def test_finalize_never_lets_the_model_change_numbers(monkeypatch):
 def test_finalize_falls_back_when_ai_down(monkeypatch):
     monkeypatch.setattr(config, "OPENAI_API_KEY", "sk-test")
     monkeypatch.setattr(llm, "_chat_json", lambda *a, **k: (_ for _ in ()).throw(llm.LLMUnavailable("down")))
+    # (a name already in the document's script is never sent to the AI; the Hindi subject is)
     body = dict(doc_type="govt_application", spoken_language="en", doc_language="en",
-                fields={"full_name": dict(value="Mahesh", status="CONFIRMED")})
+                fields={"full_name": dict(value="Mahesh", status="CONFIRMED"),
+                        "subject": dict(value="गली की बत्ती खराब है", status="CONFIRMED")})
     r = client.post("/api/finalize", json=body)
     assert r.status_code == 200 and r.json()["doc_fields"]["full_name"] == "Mahesh" and r.json()["notes"]["_"]
 

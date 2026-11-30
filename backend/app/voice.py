@@ -15,6 +15,7 @@ If faster-whisper is not installed or the model cannot be loaded, `status()` say
 """
 import io
 import logging
+import re
 import threading
 import time
 from typing import Optional
@@ -215,7 +216,7 @@ def _transcript_language(recognizer: str, transcript: str) -> Optional[str]:
 
 
 def decide(lid: Optional[dict], recognizer: str, transcript: str, stt_confidence: Optional[float],
-           preferred: Optional[str] = None) -> dict:
+           preferred: Optional[str] = None, field_type: Optional[str] = None) -> dict:
     """What the browser should do with one microphone utterance.
 
     lid: the audio check (identify()), or None when it is not available.
@@ -223,10 +224,25 @@ def decide(lid: Optional[dict], recognizer: str, transcript: str, stt_confidence
     switch  - another supported language was spoken: switch the recogniser to `language` and transcribe the same
               recording again (or ask the citizen to say it again). This transcript is never used.
     unclear - cannot tell, and the transcript looks unreliable: ask to repeat / use the language selector.
+    field_type: the type of the field this utterance answers (a follow-up question), if any.
     """
     from . import detect
     text = (transcript or "").strip()
     heard = lid.get("language") if lid else None
+    # 0. A name or a phone number is the same in every language. The answer to such a question says nothing about
+    #    the conversation language (Whisper often hears Indian names and digits said in English as Hindi), and it
+    #    has no English words to check: it is kept as transcribed, in the recogniser's script. Only the transcript
+    #    itself can show that a whole sentence in another language was said ("माय नेम इस रवि कुमार").
+    if text and field_type in ("phone", "number"):
+        from .service import number_runs
+        runs = number_runs(text)
+        # a phone answer needs a real run of digits: "no at char char" (Hindi digits heard by an English
+        # recogniser) is better transcribed again in the language that was spoken
+        if runs and (field_type == "number" or max(map(len, runs)) >= 6):
+            return {"action": "keep", "language": recognizer, "reason": "field_number"}
+    if text and field_type == "name" and not re.search(r"\d", text):
+        if len(text.split()) < 5 or not _transcript_language(recognizer, text):
+            return {"action": "keep", "language": recognizer, "reason": "field_name"}
     # 1. the audio clearly says another language
     if heard and heard != recognizer:
         need = config.VOICE_LID_THRESHOLDS.get(heard, 0.8)

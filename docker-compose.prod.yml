@@ -1,0 +1,32 @@
+# Public deployment: docker-compose.yml plus HTTPS and a password in front of it.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#
+# Needs in .env (see .env.example and DEPLOY.md): SITE_ADDRESS, BASIC_AUTH_USER, BASIC_AUTH_HASH.
+# Compose refuses to start without them, so the site can never go online without its password.
+services:
+  frontend:
+    ports: !reset []  # not published: only Caddy (below) is reachable from the internet
+
+  caddy:
+    image: caddy:2.10.2-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:?set SITE_ADDRESS in .env (your domain, e.g. petition.example.org)}
+      BASIC_AUTH_USER: ${BASIC_AUTH_USER:?set BASIC_AUTH_USER in .env}
+      BASIC_AUTH_HASH: ${BASIC_AUTH_HASH:?set BASIC_AUTH_HASH in .env (see DEPLOY.md)}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data  # certificates: kept across restarts (Let's Encrypt rate-limits new ones)
+      - caddy_config:/config
+    depends_on:
+      frontend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:

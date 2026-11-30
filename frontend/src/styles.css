@@ -49,7 +49,7 @@ main { flex: 1; padding: 16px 20px 24px; max-width: 1280px; width: 100%; margin:
 .review-lang-selector .chips { gap: 4px; }
 .consent { display: flex; gap: 10px; align-items: flex-start; margin: 22px 0 16px; padding: 12px 14px; background: var(--bg); border-radius: 10px; cursor: pointer; }
 .consent input { width: 22px; height: 22px; margin-top: 2px; flex: none; }
-input[type=text], input[type=date], select, textarea { width: 100%; border: 1px solid #c8d1cf; border-radius: 10px; padding: 10px 12px; background: #fff; min-height: 44px; }
+input[type=text], input[type=password], input[type=date], select, textarea { width: 100%; border: 1px solid #c8d1cf; border-radius: 10px; padding: 10px 12px; background: #fff; min-height: 44px; }
 input:focus, select:focus, textarea:focus, button:focus-visible { outline: 3px solid #8fd0ca; outline-offset: 1px; }
 textarea { resize: vertical; }
 
@@ -129,3 +129,26 @@ textarea { resize: vertical; }
 .pill.st-draft { background: var(--amber-l); color: var(--amber); }
 .pill.st-confirmed { background: var(--teal-l); color: var(--teal); }
 .pill.st-approved { background: var(--green-l); color: var(--green); }
+
+/* app launch (PWA) and install */
+.boot { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; color: var(--teal); }
+.boot img { border-radius: 16px; } .boot b { font-size: 18px; } .boot span { color: var(--grey); font-size: 14px; }
+.install { position: relative; }
+.install-btn { border-color: var(--teal); color: var(--teal); min-height: 36px; padding: 4px 12px; font-size: 14px; }
+.pill.install-ok { background: var(--green-l); color: var(--green); }
+.install-help { position: absolute; right: 0; top: calc(100% + 8px); width: min(340px, calc(100vw - 24px)); z-index: 20; box-shadow: 0 8px 24px rgba(0,0,0,.15); font-size: 14px; }
+.install-help p { margin: 8px 0 0; }
+@media (max-width: 600px) {
+  .top { padding: 8px 12px; gap: 8px; }
+  .brand small { display: none; }
+  .mode { font-size: 11px; padding: 3px 8px; }
+  .bar { flex-wrap: wrap; padding: 8px 12px; gap: 6px; }
+  .install-help { position: fixed; left: 12px; right: 12px; top: 64px; width: auto; }
+}
+/* installed app: room for the Android gesture bar under the bottom bar */
+@media (display-mode: standalone) { .bar { padding-bottom: max(10px, env(safe-area-inset-bottom)); } }
+
+/* microphone permission panel */
+.mic-panel { align-items: flex-start; justify-content: space-between; }
+.mic-panel .mic-text { flex: 1 1 260px; display: flex; flex-direction: column; gap: 4px; }
+.mic-ok { margin: 0 0 12px; color: var(--green); }

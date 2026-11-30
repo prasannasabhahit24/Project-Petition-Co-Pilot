@@ -1,0 +1,32 @@
+# Render Blueprint: the Petition Co-Pilot backend (FastAPI in the existing Docker image), with a persistent disk for
+# the saved petitions. The frontend is on Vercel (frontend/vercel.json). See docs/DEPLOYMENT_AND_PROJECT_REPORT.md.
+#
+# Costs: a persistent disk needs a paid instance ("starter", 512 MB RAM: measured peak ~315 MB with the voice model
+# and PDFs) plus the disk (1 GB). Free instances cannot keep data: petitions would be lost on every deploy.
+services:
+  - type: web
+    name: petition-copilot-api
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    plan: starter
+    region: singapore           # nearest Render region to India
+    healthCheckPath: /api/health
+    buildFilter:
+      paths:
+        - backend/**            # a frontend-only change does not redeploy the backend
+    disk:
+      name: petitions
+      mountPath: /srv/data
+      sizeGB: 1
+    envVars:
+      - key: PETITION_DB
+        value: /srv/data/petitions.db
+      - key: ACCESS_CODE        # protects the API (saved petitions hold personal details); random, shown in the dashboard
+        generateValue: true
+      - key: CORS_ORIGINS       # the Vercel site, e.g. https://petition-copilot.vercel.app (asked for on first deploy)
+        sync: false
+      - key: OPENAI_API_KEY     # optional; empty = local mode, no AI service (asked for on first deploy)
+        sync: false
+      - key: VOICE_LID_THREADS  # the starter instance has half a CPU
+        value: "1"

@@ -84,6 +84,8 @@ class VoiceLanguageRequest(BaseModel):
     preferred_language: Optional[Lang] = None  # chosen by the writer in the selector (a preference, not a lock)
     # The audio result of an earlier call for the same recording (checking its re-transcription): no audio needed.
     audio_result: Optional[dict] = None
+    # the type of the field this utterance answers ("name", "phone", ...): a name or a number never switches language
+    field_type: Optional[str] = Field(None, max_length=20)
 
 
 class VoiceLanguageResponse(BaseModel):

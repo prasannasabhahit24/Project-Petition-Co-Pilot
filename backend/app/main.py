@@ -1,11 +1,12 @@
 import base64
 import binascii
+import hmac
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 
 from . import config, doclang, llm, render, service, store, voice
 from .docs import (DOC_TYPES, FIELDS, LANGS, MESSAGES, NO_WORDS, OFFICES, SPEECH_LANG, YES_WORDS, doc_keys,
@@ -26,8 +27,28 @@ async def lifespan(_app):
 
 
 app = FastAPI(title="Petition Co-Pilot API", version="1.0.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def access_code(request: Request, call_next):
+    """ACCESS_CODE set (public hosting): the API answers only requests that carry it. Registered before CORS, so
+    CORS wraps it: a refusal still has the CORS headers and the app can read it (and ask for the code)."""
+    path = request.url.path
+    open_path = path == "/api/health" and "deep" not in request.query_params  # for the platform's health check
+    if config.ACCESS_CODE and path.startswith("/api") and not open_path and request.method != "OPTIONS":
+        given = request.headers.get("x-access-code", "")
+        if not hmac.compare_digest(given.encode(), config.ACCESS_CODE.encode()):
+            return JSONResponse(status_code=401, content={"detail": {
+                "code": "ACCESS_REQUIRED", "message": "This Petition Co-Pilot needs its access code."}},
+                headers={"Cache-Control": "no-store"})
+    response = await call_next(request)
+    if path.startswith("/api"):
+        response.headers.setdefault("Cache-Control", "no-store")  # petitions and documents: never cached
+    return response
+
+
 app.add_middleware(CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_methods=["GET", "POST", "PUT", "DELETE"],
-                   allow_headers=["Content-Type"], expose_headers=["X-Document-Id", "Content-Disposition"])
+                   allow_headers=["Content-Type", "X-Access-Code"], expose_headers=["X-Document-Id", "Content-Disposition"])
 
 
 @app.get("/")
@@ -134,7 +155,8 @@ def voice_language(req: VoiceLanguageRequest):
         except voice.BadAudio as e:
             log.info("voice language check: unreadable audio (%s)", e)
             lid = None
-    d = voice.decide(lid, req.recognizer_language, req.transcript, req.stt_confidence, req.preferred_language)
+    d = voice.decide(lid, req.recognizer_language, req.transcript, req.stt_confidence, req.preferred_language,
+                     req.field_type)
     lid = lid or {}
     return VoiceLanguageResponse(
         available=bool(lid) if (req.audio_b64 or req.audio_result is not None) else voice.status()["available"], action=d["action"],  # type: ignore[arg-type]

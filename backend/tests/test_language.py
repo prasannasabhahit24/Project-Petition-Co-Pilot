@@ -269,7 +269,7 @@ def test_unclear_answer_is_asked_again_not_guessed():
                    focus_field="full_name", asked_keys=[], followups_done=1)
         assert res["fields"]["full_name"]["value"] is None
         assert res["next_question"]["key"] == "full_name"
-        assert res["next_question"]["ack"] == MESSAGES_CLARIFY[lang]
+        assert res["next_question"]["ack"] == MESSAGES_CLARIFY_NAME[lang]  # a name: "say it again, or spell it"
         # second unclear answer: the client gives up on the field (asked_keys) and the dialogue moves on
         res = post("/api/extract", doc_type="name_mismatch", language=lang, mode="answer", utterance=said,
                    focus_field="full_name", asked_keys=["full_name"], followups_done=2)
@@ -307,6 +307,10 @@ def test_answers_map_fields_for_other_documents_too():
 MESSAGES_CLARIFY = {
     "en": "Sorry, I did not understand that clearly. Let me ask again.",
     "hi": "माफ़ कीजिए, मैं ठीक से समझ नहीं पाया। मैं फिर से पूछता हूँ।",
+}
+MESSAGES_CLARIFY_NAME = {
+    "en": "Sorry, I did not catch the name clearly. Please say it again slowly, or spell it letter by letter.",
+    "hi": "माफ़ कीजिए, नाम ठीक से समझ नहीं आया। कृपया धीरे-धीरे फिर से बताइए, या अक्षर-अक्षर करके बोलिए।",
 }
 
 

@@ -185,7 +185,7 @@ def finalize(doc_type: str, spoken_language: str, doc_language: str,
 
     Values still not in the document language after the first answer are sent once more with an explicit retry
     instruction. Whatever is still wrong after that is reported by the caller's language check, never hidden."""
-    from .doclang import value_issue
+    from .doclang import transliterate_name, value_issue
 
     def meaning(k: str) -> str:
         return EXTRA_MEANING.get(k) or FIELDS[k]["desc"]
@@ -196,6 +196,17 @@ def finalize(doc_type: str, spoken_language: str, doc_language: str,
     todo = {k: v for k, v in values.items() if v and (k in EXTRA_MEANING or FIELDS[k]["type"] in _REWORD_TYPES)}
     out = dict(values)
     notes: dict[str, list[str]] = {}
+    # Personal names are never translated or "corrected". Already in the document's script: unchanged, the model
+    # never sees them. Kannada <-> Devanagari: letter by letter, exactly (the two scripts are parallel). Only a
+    # change between Latin and an Indic script is left to the model, and checked below.
+    for k in [k for k in todo if ftype(k) == "name"]:
+        if value_issue(doc_language, todo[k], "name") is None:
+            del todo[k]
+        elif t := transliterate_name(todo[k], doc_language):
+            out[k] = t
+            notes.setdefault(k, []).append("Name written letter by letter in the document's script. "
+                                           "Please check the spelling with the citizen.")
+            del todo[k]
     if not todo:
         return out, notes
     lang = LANG_NAME_FOR_LLM[doc_language]
@@ -218,6 +229,13 @@ def finalize(doc_type: str, spoken_language: str, doc_language: str,
             if sorted(digit_runs(new)) != sorted(digit_runs(todo[k])):
                 notes.setdefault(k, []).append("AI re-wording changed a number, so the original was kept")
                 continue
+            if ftype(k) == "name":
+                if len(new.split()) != len(todo[k].split()):  # words added, dropped or merged: not a transliteration
+                    notes.setdefault(k, []).append("AI changed the words of the name, so it was kept as said")
+                    continue
+                msg = f"Name written in {lang} script by the AI. Please check the spelling with the citizen."
+                if msg not in notes.get(k, []):
+                    notes.setdefault(k, []).append(msg)
             out[k] = ascii_digits(new)
 
     ask(todo, retry=False)
