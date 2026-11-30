@@ -191,7 +191,8 @@ plus a CI step validating it. Not used for Vercel + Render.
 
 ## 9. Limitations
 
-* No access control: no accounts and no access code, so everyone who opens the site sees every saved petition.
+* No user accounts: saved petitions are isolated per browser session (see "Session isolation" in the README), not
+  per person, so everyone using the same browser profile shares one history.
 * CSP allows any `*.onrender.com` backend until it is narrowed to your exact Render URL (see improvements).
 * The backend has short downtime during deploys (single instance with a disk), and voice checks are slower on
   Starter's half CPU than on a PC.

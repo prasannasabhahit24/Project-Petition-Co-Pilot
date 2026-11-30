@@ -61,8 +61,9 @@ Co-pilot: "ನಿಮ್ಮ ದೂರನ್ನು ಸಿದ್ಧಪಡಿಸಲ�
 * The backend runs on Render's **free plan**. It sleeps after about 15 minutes without use, so **the first request
   after a pause can take about a minute** while it wakes up.
 * The demo runs in **local mode** (no AI key) with the small `tiny` voice-language model.
-* **Saved petitions on the demo are public and temporary.** Everyone who opens the site sees the same history, and it
-  is erased whenever the server restarts, sleeps or is redeployed.
+* **Saved petitions on the demo are private to each browser, and temporary.** Each browser sees only its own history
+  (see [Session isolation](#session-isolation)), and it is erased whenever the server restarts, sleeps or is
+  redeployed.
 
 ---
 
@@ -124,6 +125,8 @@ Offices: Tahsildar, Sub-Registrar, Hon'ble Court, or any other office typed in.
 * Every case is saved automatically as it changes, with its status: *Draft*, *Confirmed by citizen* or
   *Approved, PDF made*.
 * Drafts can be reopened and continued where they stopped; finished documents can be reopened and re-approved.
+* **Private to each browser:** another browser or device never sees, opens or deletes them
+  ([Session isolation](#session-isolation)).
 
 **Works anywhere**
 * **No API key needed:** the whole flow works in local mode. An OpenAI key optionally improves extraction and
@@ -148,8 +151,8 @@ Offices: Tahsildar, Sub-Registrar, Hon'ble Court, or any other office typed in.
    by voice, in any of the three languages.
 5. **Review.** Every value is translated into the document language. The petition writer sees a live preview, can
    edit any field or switch the document language, ticks the approval box and generates the PDF.
-6. **Saved petitions.** The setup screen lists every saved case. **Open** continues it; **Delete** (click twice)
-   removes it for good.
+6. **Saved petitions.** The setup screen lists the cases saved from this browser. **Open** continues it; **Delete**
+   (click twice) removes it for good.
 
 ---
 
@@ -379,8 +382,12 @@ All endpoints are under `/api`. Interactive documentation is served by the backe
 | POST | `/api/finalize` | Translate every value into the document language and check it |
 | POST | `/api/preview` | HTML preview plus any language issues |
 | POST | `/api/pdf` | Generate the A4 PDF (gated: returns 409 until every check passes) |
-| GET / POST | `/api/petitions` | List saved petitions / save a new one |
-| GET / PUT / DELETE | `/api/petitions/{id}` | Open / update / delete a saved petition |
+| GET / POST | `/api/petitions` | List this session's saved petitions / save a new one |
+| GET / PUT / DELETE | `/api/petitions/{id}` | Open / update / delete one of this session's saved petitions |
+
+Every `/api/petitions` call needs the `X-Petition-Session` header (see [Session isolation](#session-isolation)):
+without a valid one the answer is `401 NO_SESSION`, and another session's petition answers `404 NOT_FOUND`, exactly
+like one that does not exist.
 
 ---
 
@@ -436,9 +443,9 @@ The website is also an installable app: the same site, no separate Android proje
 ## Privacy and security
 
 * **Audio is never stored.** Each utterance is sent once for the language check, decoded in memory and discarded.
-* **No access control:** there are no user accounts and no access code. Anyone who can open the site can list,
-  open and delete saved petitions. That is fine for the demo with made-up data; for real data, add a login first
-  (for example the Caddy password in `DEPLOY.md`), or set `PETITION_DB=` to switch saving off.
+* **Saved petitions are isolated per browser session**, enforced by the server (details below). There are still no
+  user accounts: for real data, add a login as well (for example the Caddy password in `DEPLOY.md`), or set
+  `PETITION_DB=` to switch saving off.
 * API responses are never cached (`Cache-Control: no-store`), and CORS allows only the configured site.
 * The backend runs as an unprivileged user; nginx and Vercel send security headers (CSP, `nosniff`, frame and
   permissions policies).
@@ -446,6 +453,31 @@ The website is also an installable app: the same site, no separate Android proje
   the frontend.
 * With an OpenAI key, the citizen's words (text only, never audio) are sent to OpenAI. Without a key, nothing leaves
   your server except the browser's own speech recognition.
+
+### Session isolation
+
+There is no login, so saved petitions belong to a **browser session** instead of a user:
+
+1. The first time the app runs, the browser creates a **random 256-bit secret** (`crypto.getRandomValues`) and keeps it
+   in `localStorage` (`petition-copilot-session`). In a private window where storage is blocked, it lasts for that page.
+2. Every API request sends it in the **`X-Petition-Session`** header. A header is used, not a cookie, because the
+   Vercel frontend and the Render backend are different sites and browsers block cross-site cookies.
+3. The server stores only the **SHA-256 hash** of the secret as each petition's owner, never the secret itself.
+4. **Every** list, open, save, update and delete is limited to the caller's own petitions, in the SQL query itself.
+   Another session's petition gets the same `404` as one that never existed, so nothing reveals that it exists.
+   Saving to another session's id is refused, never taken over. Missing, short or guessable values (such as a device
+   id) get `401 NO_SESSION`.
+5. **Resume draft** uses the same rules: the local draft is in this browser only, and its saved petition id is
+   checked by the server like any other. If the id is not this session's, the app saves to a new petition.
+6. Petition responses are `Cache-Control: no-store` and `Vary: X-Petition-Session`; the service worker never caches
+   `/api/`.
+7. Petitions saved before sessions existed have no owner. They are **deleted** when the server starts, and the log
+   says how many.
+
+**What this is not:** it is not authentication. The secret is a bearer token: anyone using **the same browser
+profile** (for example a shared office computer) is the same session and sees the same history and draft, and
+anyone who copies the secret can act as that session. Clearing the site's data loses the history for good; there is
+no recovery. Real per-person separation needs user accounts.
 
 ---
 
@@ -475,10 +507,12 @@ setup builds, on every push and pull request. No API key or secret is needed.
 | `test_personal_details.py` | Names and phone numbers from speech in all three languages |
 | `test_petitions.py` | Saved petitions: create, update, list, delete, persistence, saving switched off |
 | `test_access.py` | The open API without an access code, CORS for the allowed site only, no caching |
+| `test_isolation.py` | Two sessions: neither can list, open, overwrite, delete or resume the other's petitions; the session is required; only its hash is stored; ownerless petitions are deleted |
 | `frontend/tests/speech.test.mjs` | The voice layer: recognition, cancel, restarts, errors, yes / no in three languages |
 | `frontend/tests/mic.test.mjs` | Microphone permission states and clean-up |
 | `frontend/tests/pwa.test.mjs` | Install button, service-worker rules, manifest and icons |
 | `frontend/tests/api.test.mjs` | Clear messages when the server or connection is down, timeouts |
+| `frontend/tests/session.test.mjs` | The session secret: random, sent with every request, different per browser, kept across reloads |
 
 ---
 
@@ -534,7 +568,8 @@ Project-Petition-Co-Pilot/
 * Speech recognition is the browser's: Chrome and Edge only, online only (Firefox has none). Re-transcribing a
   recording needs Chrome / Edge 135+.
 * A spoken reply ends at the first pause, so a long answer with a pause may be cut short.
-* **No user accounts or access control:** everyone sees every saved petition.
+* **No user accounts:** saved petitions are isolated per browser, not per person. Everyone using the same browser
+  profile shares one history, and clearing the site's data loses it.
 * On the free Render plan, saved petitions are temporary and the first request after a pause is slow.
 * The AI path is tested with a fake client; check it live with `/api/health?deep=true` and your own key.
 * Only Kannada, Hindi and English, and three document types.
