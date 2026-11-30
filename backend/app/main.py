@@ -1,9 +1,11 @@
 import base64
 import binascii
+import hashlib
 import logging
+import re
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
@@ -35,11 +37,13 @@ async def no_store(request: Request, call_next):
     response = await call_next(request)
     if path.startswith("/api"):
         response.headers.setdefault("Cache-Control", "no-store")  # petitions and documents: never cached
+        if path.startswith("/api/petitions"):
+            response.headers.setdefault("Vary", SESSION_HEADER)  # a per-session answer, even for a misbehaving cache
     return response
 
 
 app.add_middleware(CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_methods=["GET", "POST", "PUT", "DELETE"],
-                   allow_headers=["Content-Type"], expose_headers=["X-Document-Id", "Content-Disposition"])
+                   allow_headers=["Content-Type", "X-Petition-Session"], expose_headers=["X-Document-Id", "Content-Disposition"])
 
 
 @app.get("/")
@@ -175,33 +179,58 @@ def _valid_id(pid: str) -> str:
     return pid
 
 
+# Session isolation (there are no user accounts). Each browser makes a random 256-bit secret once and sends it with
+# every request in X-Petition-Session. Saved petitions belong to the hash of that secret: a session sees, opens,
+# changes and deletes only its own. This is a bearer secret, not authentication: whoever has the browser profile
+# (or copies the secret) is that session, and there is no recovery if it is lost. A guessable value such as a
+# device id would not be accepted: the secret must be long and random-looking (checked below).
+SESSION_HEADER = "X-Petition-Session"
+_SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{43,128}$")  # >= 43 base64url characters: at least 256 bits from the browser
+
+
+def session_owner(x_petition_session: str | None = Header(default=None)) -> str:
+    token = (x_petition_session or "").strip()
+    if not _SESSION_RE.fullmatch(token):
+        raise HTTPException(401, detail={"code": "NO_SESSION",
+                                         "message": "This browser session is missing. Reload the page and try again."})
+    return hashlib.sha256(token.encode()).hexdigest()  # only the hash is stored
+
+
+def _not_found():
+    # the same answer for "does not exist" and "belongs to another session": nothing about others is revealed
+    return HTTPException(404, detail={"code": "NOT_FOUND", "message": "No saved petition with this id"})
+
+
 @app.get("/api/petitions", response_model=list[PetitionSummary])
-def list_petitions():
-    return _store(store.list_all)
+def list_petitions(owner: str = Depends(session_owner)):
+    return _store(store.list_all, owner)
 
 
 @app.post("/api/petitions", response_model=PetitionSummary)
-def create_petition(req: PetitionSave):
-    return _store(store.save, req.data, req.status)
+def create_petition(req: PetitionSave, owner: str = Depends(session_owner)):
+    return _store(store.save, owner, req.data, req.status)
 
 
 @app.put("/api/petitions/{pid}", response_model=PetitionSummary)
-def update_petition(pid: str, req: PetitionSave):
-    return _store(store.save, req.data, req.status, _valid_id(pid))
+def update_petition(pid: str, req: PetitionSave, owner: str = Depends(session_owner)):
+    p = _store(store.save, owner, req.data, req.status, _valid_id(pid))
+    if not p:
+        raise _not_found()
+    return p
 
 
 @app.get("/api/petitions/{pid}", response_model=Petition)
-def get_petition(pid: str):
-    p = _store(store.get, _valid_id(pid))
+def get_petition(pid: str, owner: str = Depends(session_owner)):
+    p = _store(store.get, owner, _valid_id(pid))
     if not p:
-        raise HTTPException(404, detail={"code": "NOT_FOUND", "message": "No saved petition with this id"})
+        raise _not_found()
     return p
 
 
 @app.delete("/api/petitions/{pid}")
-def delete_petition(pid: str):
-    if not _store(store.delete, _valid_id(pid)):
-        raise HTTPException(404, detail={"code": "NOT_FOUND", "message": "No saved petition with this id"})
+def delete_petition(pid: str, owner: str = Depends(session_owner)):
+    if not _store(store.delete, owner, _valid_id(pid)):
+        raise _not_found()
     return {"deleted": pid}
 
 

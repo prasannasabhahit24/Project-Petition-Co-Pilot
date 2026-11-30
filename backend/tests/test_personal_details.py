@@ -11,7 +11,7 @@ from app import config, llm, main, voice
 from app.docs import MESSAGES
 from app.service import grounded, number_runs, phone_from_speech
 
-client = TestClient(main.app)
+client = TestClient(main.app, headers={"X-Petition-Session": "s" * 43})  # one browser session
 PHONE = "9844567890"
 
 

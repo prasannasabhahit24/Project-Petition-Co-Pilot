@@ -263,7 +263,13 @@ export default function App() {
     loadedRef.current = null
     const t = setTimeout(() => {
       setSaveState('saving')
-      getJSON(`/petitions/${id}`, { status, data }, 'PUT').then(() => setSaveState('saved')).catch(() => setSaveState('error'))
+      const put = (pid) => getJSON(`/petitions/${pid}`, { status, data }, 'PUT')
+      put(id).catch((e) => {
+        // the id is not this session's (e.g. a draft kept from before sessions): never touch it, save as a new one
+        if (e.code !== 'NOT_FOUND' || petitionIdRef.current !== id) throw e
+        petitionIdRef.current = newPetitionId()
+        return put(petitionIdRef.current)
+      }).then(() => setSaveState('saved')).catch(() => setSaveState('error'))
     }, 1000)
     return () => clearTimeout(t)
   }, [cfg, stage, fields, story, setup, cur, docFields, docNotes, date, pdf])

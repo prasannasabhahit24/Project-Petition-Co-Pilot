@@ -6,10 +6,43 @@
 const ENV = (typeof import.meta !== 'undefined' && import.meta.env) || {}
 export const API_BASE = String(ENV.VITE_API_BASE || '/api').replace(/\/+$/, '')
 
+// Session isolation: this browser's saved petitions belong to a random secret made here once (32 bytes from the
+// browser's cryptographic generator) and sent with every request. The server keeps only its hash and shows each
+// session its own petitions only. It is a bearer secret, not a login: anyone using this same browser profile is the
+// same session. Kept in localStorage; when that is unavailable (some private windows) it lasts for this page only.
+export const SESSION_KEY = 'petition-copilot-session'
+export const SESSION_HEADER = 'X-Petition-Session'
+const SESSION_RE = /^[A-Za-z0-9_-]{43,128}$/
+let memorySession = null
+
+export function newSessionSecret(cryptoImpl = globalThis.crypto) {
+  const bytes = new Uint8Array(32)
+  cryptoImpl.getRandomValues(bytes)
+  let bin = ''
+  for (const b of bytes) bin += String.fromCharCode(b)
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') // base64url: 43 characters
+}
+
+export function sessionSecret(storage = globalThis.localStorage) {
+  try {
+    const s = storage && storage.getItem(SESSION_KEY)
+    if (s && SESSION_RE.test(s)) return s
+  } catch { /* storage blocked: the page-only session below */ }
+  const s = newSessionSecret()
+  try {
+    if (!storage) throw new Error('no storage')
+    storage.setItem(SESSION_KEY, s)
+    return s
+  } catch {
+    memorySession = memorySession || s // private mode: one session for this page
+    return memorySession
+  }
+}
+
 export async function api(path, body, method, { timeoutMs } = {}) {
   const ctl = timeoutMs && typeof AbortController !== 'undefined' ? new AbortController() : null
   const timer = ctl ? setTimeout(() => ctl.abort(), timeoutMs) : null
-  const headers = {}
+  const headers = { [SESSION_HEADER]: sessionSecret() }
   const opts = body === undefined ? (method ? { method, headers } : { headers }) : {
     method: method || 'POST',
     headers: { ...headers, 'Content-Type': 'application/json' },

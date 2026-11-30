@@ -21,13 +21,14 @@ def test_no_access_code_setting_remains():
 
 def test_the_api_works_without_a_code_and_petitions_are_kept():
     assert client.get("/api/config").status_code == 200
-    assert client.get("/api/petitions").status_code == 200
-    p = client.post("/api/petitions", json={"status": "draft", "data": {
+    s = {"X-Petition-Session": "a" * 43}  # saved petitions need the browser's session (not an access code)
+    assert client.get("/api/petitions", headers=s).status_code == 200
+    p = client.post("/api/petitions", headers=s, json={"status": "draft", "data": {
         "fields": {"full_name": {"value": "ರವಿ ಕುಮಾರ್"}, "phone": {"value": "9844567890"}}}}).json()
-    got = client.get(f"/api/petitions/{p['id']}")
+    got = client.get(f"/api/petitions/{p['id']}", headers=s)
     assert got.status_code == 200 and got.json()["data"]["fields"]["phone"]["value"] == "9844567890"
     assert got.headers["cache-control"] == "no-store"  # personal details are never cached
-    assert client.delete(f"/api/petitions/{p['id']}").status_code == 200
+    assert client.delete(f"/api/petitions/{p['id']}", headers=s).status_code == 200
 
 
 def test_a_stale_access_code_header_is_simply_ignored():
@@ -47,7 +48,7 @@ def test_cross_site_app_can_call_the_api(monkeypatch):
         if m.cls is CORSMiddleware:
             monkeypatch.setitem(m.kwargs, "allow_origins", [SITE])
     pre = client.options("/api/petitions", headers={"Origin": SITE, "Access-Control-Request-Method": "POST",
-                                                    "Access-Control-Request-Headers": "content-type"})
+                                                    "Access-Control-Request-Headers": "content-type, x-petition-session"})
     assert pre.status_code == 200 and pre.headers.get("access-control-allow-origin") == SITE
     r = client.get("/api/config", headers={"Origin": SITE})
     assert r.status_code == 200 and r.headers.get("access-control-allow-origin") == SITE

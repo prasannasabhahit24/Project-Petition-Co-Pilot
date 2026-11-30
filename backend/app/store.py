@@ -4,6 +4,10 @@ One row per petition. The case itself (setup, fields, story, document wording, .
 the browser sends it, so nothing the writer entered is lost; a few columns are copied out of it for the history
 list. The database holds personal details: it stays on this machine (or in the Docker volume) and is never sent
 anywhere. PETITION_DB sets its path; PETITION_DB="" switches saving off.
+
+Every petition belongs to one session (`owner`: the SHA-256 hash of the browser's session secret, never the secret
+itself). Every read, update and delete is limited to the caller's own rows: another session's petition is treated
+exactly like one that does not exist. Rows saved before owners existed have none and are visible to nobody.
 """
 import json
 import sqlite3
@@ -30,10 +34,11 @@ CREATE TABLE IF NOT EXISTS petitions (
     language     TEXT,
     doc_language TEXT,
     title        TEXT NOT NULL DEFAULT '',
-    data         TEXT NOT NULL
+    data         TEXT NOT NULL,
+    owner        TEXT
 );
-CREATE INDEX IF NOT EXISTS petitions_updated ON petitions (updated_at DESC);
 """
+_INDEX = "CREATE INDEX IF NOT EXISTS petitions_owner_updated ON petitions (owner, updated_at DESC)"
 
 
 class StoreDisabled(Exception):
@@ -55,6 +60,11 @@ def _connect() -> sqlite3.Connection:
     if path not in _ready:
         with _lock:
             con.executescript(_SCHEMA)
+            cols = {r[1] for r in con.execute("PRAGMA table_info(petitions)")}
+            if "owner" not in cols:  # a database from before sessions: its rows get no owner (hidden from all)
+                con.execute("ALTER TABLE petitions ADD COLUMN owner TEXT")
+            con.execute(_INDEX)
+            con.commit()
             _ready.add(path)
     return con
 
@@ -86,8 +96,15 @@ def _summary(row: sqlite3.Row) -> dict:
                                 "doc_language", "title")}
 
 
-def save(data: dict, status: str, petition_id: Optional[str] = None) -> dict:
-    """Create (no id) or update a petition. Returns its summary. An unknown id is created with that id."""
+def _check_owner(owner: str) -> None:
+    if not owner:  # never query with an empty owner: that would match nothing safely, but is always a bug
+        raise ValueError("owner is required")
+
+
+def save(owner: str, data: dict, status: str, petition_id: Optional[str] = None) -> Optional[dict]:
+    """Create (no id) or update one of the owner's petitions. Returns its summary. An unknown id is created with
+    that id for this owner. An id that belongs to another owner returns None and changes nothing."""
+    _check_owner(owner)
     if status not in STATUSES:
         raise ValueError(f"status must be one of {STATUSES}")
     cur = data.get("cur") or {}
@@ -95,35 +112,43 @@ def save(data: dict, status: str, petition_id: Optional[str] = None) -> dict:
                 doc_language=cur.get("docLang"), title=_title(data),
                 data=json.dumps(data, ensure_ascii=False))
     now = _now()
+    params = {**cols, "now": now, "owner": owner}
     with _db() as con:
-        if petition_id and con.execute("SELECT 1 FROM petitions WHERE id = ?", (petition_id,)).fetchone():
+        con.execute("BEGIN IMMEDIATE")  # the ownership check and the write happen together
+        found = con.execute("SELECT owner FROM petitions WHERE id = ?", (petition_id,)).fetchone()             if petition_id else None
+        if found is not None:
+            if found["owner"] != owner:
+                return None  # another session's petition (or one from before sessions): untouched
             con.execute("UPDATE petitions SET updated_at = :now, status = :status, doc_type = :doc_type, "
                         "language = :language, doc_language = :doc_language, title = :title, data = :data "
-                        "WHERE id = :id", {**cols, "now": now, "id": petition_id})
+                        "WHERE id = :id AND owner = :owner", {**params, "id": petition_id})
         else:
             petition_id = petition_id or uuid.uuid4().hex
             con.execute("INSERT INTO petitions (id, created_at, updated_at, status, doc_type, language, "
-                        "doc_language, title, data) VALUES (:id, :now, :now, :status, :doc_type, :language, "
-                        ":doc_language, :title, :data)", {**cols, "now": now, "id": petition_id})
-        row = con.execute("SELECT * FROM petitions WHERE id = ?", (petition_id,)).fetchone()
+                        "doc_language, title, data, owner) VALUES (:id, :now, :now, :status, :doc_type, :language, "
+                        ":doc_language, :title, :data, :owner)", {**params, "id": petition_id})
+        row = con.execute("SELECT * FROM petitions WHERE id = ? AND owner = ?", (petition_id, owner)).fetchone()
     return _summary(row)
 
 
-def get(petition_id: str) -> Optional[dict]:
+def get(owner: str, petition_id: str) -> Optional[dict]:
+    _check_owner(owner)
     with _db() as con:
-        row = con.execute("SELECT * FROM petitions WHERE id = ?", (petition_id,)).fetchone()
+        row = con.execute("SELECT * FROM petitions WHERE id = ? AND owner = ?", (petition_id, owner)).fetchone()
     if not row:
         return None
     return {**_summary(row), "data": json.loads(row["data"])}
 
 
-def list_all(limit: int = 200) -> list[dict]:
+def list_all(owner: str, limit: int = 200) -> list[dict]:
+    _check_owner(owner)
     with _db() as con:
-        rows = con.execute("SELECT * FROM petitions ORDER BY updated_at DESC, created_at DESC LIMIT ?",
-                           (limit,)).fetchall()
+        rows = con.execute("SELECT * FROM petitions WHERE owner = ? ORDER BY updated_at DESC, created_at DESC "
+                           "LIMIT ?", (owner, limit)).fetchall()
     return [_summary(r) for r in rows]
 
 
-def delete(petition_id: str) -> bool:
+def delete(owner: str, petition_id: str) -> bool:
+    _check_owner(owner)
     with _db() as con:
-        return con.execute("DELETE FROM petitions WHERE id = ?", (petition_id,)).rowcount > 0
+        return con.execute("DELETE FROM petitions WHERE id = ? AND owner = ?", (petition_id, owner)).rowcount > 0

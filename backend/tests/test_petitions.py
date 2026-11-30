@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from app import config, main
 
-client = TestClient(main.app)
+client = TestClient(main.app, headers={"X-Petition-Session": "s" * 43})  # one browser session
 
 
 @pytest.fixture(autouse=True)
