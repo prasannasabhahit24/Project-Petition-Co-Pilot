@@ -54,6 +54,7 @@ Co-pilot: "ನಿಮ್ಮ ದೂರನ್ನು ಸಿದ್ಧಪಡಿಸಲ�
 |---|---|
 | **App** | **https://project-petition-co-pilot.vercel.app** |
 | **API** | https://project-petition-co-pilot.onrender.com ([health check](https://project-petition-co-pilot.onrender.com/api/health)) |
+| **Pitch deck** | [**Download the PDF**](https://github.com/prasannasabhahit24/Project-Petition-Co-Pilot/raw/main/docs/Petition-Co-Pilot_Pitch-Deck_Wispr-x-Scaler-Hackathon.pdf) (14 slides) · [view on GitHub](docs/Petition-Co-Pilot_Pitch-Deck_Wispr-x-Scaler-Hackathon.pdf) |
 
 * Open the app in **Chrome or Edge** on a PC or an Android phone, allow the microphone, and start speaking.
   **No sign-up, no login and no access code.**
@@ -616,6 +617,8 @@ Project-Petition-Co-Pilot/
 
 ## More documentation
 
+* **[Pitch deck (PDF, download)](https://github.com/prasannasabhahit24/Project-Petition-Co-Pilot/raw/main/docs/Petition-Co-Pilot_Pitch-Deck_Wispr-x-Scaler-Hackathon.pdf):** the 14-slide Wispr x Scaler Hackathon deck: problem,
+  solution, flow, safety, architecture, status, roadmap and team. [View it on GitHub](docs/Petition-Co-Pilot_Pitch-Deck_Wispr-x-Scaler-Hackathon.pdf).
 * **[docs/DEPLOYMENT_AND_PROJECT_REPORT.md](docs/DEPLOYMENT_AND_PROJECT_REPORT.md):** Vercel + Render deployment,
   environment variables, security, rollback, logs.
 * **[DEPLOY.md](DEPLOY.md):** one-server deployment with HTTPS and a password.
