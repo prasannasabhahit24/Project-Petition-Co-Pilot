@@ -1201,7 +1201,9 @@ export default function App() {
               <div className="card history" data-testid="history">
                 <div className="chead">
                   <h2>Saved petitions</h2>
-                  <span className="hint">Saved on this computer · {history.length}</span>
+                  <span className="hint" data-testid="history-where">{cfg.history_temporary
+                    ? `Temporary: kept on the server only until it restarts (free hosting) · ${history.length}`
+                    : `Saved on this computer · ${history.length}`}</span>
                 </div>
                 <ul className="hist">
                   {history.map((h) => (

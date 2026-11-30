@@ -11,7 +11,9 @@ if [ "$(id -u)" = "0" ]; then
         mkdir -p "$dir"
         chown app "$dir" 2>/dev/null || echo "warning: could not give $dir to the app user; saving may fail" >&2
     fi
-    # setpriv replaces itself with the app (no root process stays behind; stop signals reach the app directly)
+    # setpriv replaces itself with the app (no root process stays behind; stop signals reach the app directly).
+    # It keeps root's environment, so the app user's own home is set first (the voice model cache lives there).
+    export HOME=/home/app USER=app LOGNAME=app
     exec setpriv --reuid=app --regid=app --init-groups -- "$@"
 fi
 exec "$@"

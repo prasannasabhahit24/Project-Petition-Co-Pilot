@@ -17,6 +17,32 @@ in production without one (see [Security](#security-considerations)).
 
 ---
 
+## 0. Render Free variant (chosen for a 4-day demo, no payment)
+
+Measured on this PC with the real image limited like Render Free (512 MB RAM, **0.1 CPU**), 30 Nov 2026:
+
+| | |
+|---|---|
+| Start-up | health check answers after ~11 s; voice model loaded after ~20 s (`base`, built into the image) |
+| Memory | peak ~350 MB (voice checks + Kannada PDFs): fits in 512 MB, no out-of-memory |
+| Voice language check | **`base`: 11–14 s** per spoken answer (the app gives up at 15 s and uses the transcript). **`tiny`: ~5.5 s** (downloaded at each start: start-up ~35–60 s) |
+| PDF | first ~8 s (fonts loading), then ~1 s |
+| Follow-up answers (names, phones) | instant |
+
+**Render settings:** Docker · branch `main` · Root Directory `backend` · Dockerfile Path `./Dockerfile` ·
+region Singapore · Free · Health Check Path `/api/health`. No disk, no Caddy, no `docker-compose.prod.yml`, no
+`render.yaml` (that file is only for the paid Blueprint variant below).
+
+**Environment variables (Render Free):** `ACCESS_CODE` (mandatory, long random value), `CORS_ORIGINS` (the
+Vercel URL), `VOICE_LID_THREADS=1`, `HISTORY_TEMPORARY=1`; optional `VOICE_LID_MODEL=tiny` (faster, less
+tested for Kannada / Hindi), or `VOICE_LID=0` (no audio language check: instant, the language comes from the
+selector and the words), or `PETITION_DB=` (empty: no saved history at all). Do not set `PORT`.
+
+**What is lost on Render Free:** the saved-petitions database lives inside the container. It is erased on every
+redeploy, restart, environment-variable change, and when the free service sleeps after ~15 minutes without
+requests (the next request then takes about a minute to wake it). In-progress drafts are also kept in each
+browser (local storage), and finished documents are kept as the downloaded PDFs.
+
 ## 1. Deployment architecture
 
 ```

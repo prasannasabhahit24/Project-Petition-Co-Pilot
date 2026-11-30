@@ -72,3 +72,14 @@ def test_saving_switched_off_is_a_clear_503(monkeypatch):
     r = client.get("/api/petitions")
     assert r.status_code == 503 and r.json()["detail"]["code"] == "STORE_DISABLED"
     assert client.get("/api/config").json()["history"] is False
+
+
+def test_temporary_storage_is_said_not_hidden(monkeypatch):
+    # a free host without a persistent disk: the app must not present the history as kept
+    assert client.get("/api/config").json()["history_temporary"] is False  # default: unchanged wording
+    monkeypatch.setattr(config, "HISTORY_TEMPORARY", True)
+    j = client.get("/api/config").json()
+    assert j["history"] is True and j["history_temporary"] is True
+    monkeypatch.setattr(config, "PETITION_DB", "")  # saving off: no history, nothing to call temporary
+    j = client.get("/api/config").json()
+    assert j["history"] is False and j["history_temporary"] is False

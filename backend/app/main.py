@@ -108,6 +108,7 @@ def get_config():
         "langs": LANGS, "speech_lang": SPEECH_LANG, "doc_types": doc_types, "offices": OFFICES,
         "voice": voice.status(),
         "history": store.enabled(),  # saved petitions (local SQLite)
+        "history_temporary": store.enabled() and config.HISTORY_TEMPORARY,  # lost when the server restarts
         "questions": {k: f["q"] for k, f in FIELDS.items()},
         "messages": MESSAGES, "yes_words": YES_WORDS, "no_words": NO_WORDS, "samples": samples,
         "rules": {
