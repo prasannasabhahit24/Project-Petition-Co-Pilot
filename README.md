@@ -4,6 +4,40 @@
 
 Built for the Wispr x Scaler Hackathon (theme: voice-first products for India).
 
+> **Prepares documents only. It does not give legal advice.** Hackathon prototype: the Hindi and Kannada legal
+> wording still needs review by a native-speaking advocate. **Use made-up details only on the public demo.**
+
+## Live demo
+
+* **App (frontend, Vercel):** https://project-petition-co-pilot.vercel.app. Open it in **Chrome or Edge**, allow the microphone and start speaking. **No login and no access code.**
+* **API (backend, Render):** https://project-petition-co-pilot.onrender.com. Health check: [`/api/health`](https://project-petition-co-pilot.onrender.com/api/health).
+* The backend runs on Render's **free** plan. After about 15 minutes without use it sleeps, so the **first request can take about a minute** while it wakes up.
+* The demo runs in **local mode** (no OpenAI key) with the small `tiny` voice-language model.
+* **Saved petitions on the demo are temporary and public:** anyone who opens the site sees the same history, and it is erased whenever the server restarts, sleeps or is redeployed.
+
+## What works
+
+* **Speak, don't fill forms.** The citizen tells the story by voice in Kannada, Hindi or English (or types it). The spoken language and the document needed are worked out automatically.
+* **Three documents:** name-mismatch affidavit, address declaration, and government application / complaint.
+* **Only what is missing is asked**, one question at a time, in the citizen's language. Names, ages and phone numbers are understood in all three languages, including number words.
+* **Read-back and confirmation:** numbers digit by digit, uncertain names spelled out, corrections by voice. Nothing becomes a document until the citizen confirms and the petition writer approves.
+* **One document, one language:** every value is translated into the document language. Mixed-language text is flagged and blocks the PDF.
+* **Print-ready A4 PDF** with correct Kannada and Devanagari shaping and a document ID.
+* **Saved petitions** (draft, confirmed, approved) that can be reopened and continued.
+* **Installable app (PWA)** on Android and desktop Chrome / Edge.
+* **Works with no API key** (local mode); an OpenAI key optionally improves extraction and translation.
+
+## Optional services
+
+Each one switches on only when it is configured. Without any of them the app still runs end to end.
+
+| Service | What it adds | Without it |
+|---|---|---|
+| OpenAI (`OPENAI_API_KEY`) | Extraction of fields from free speech, full translation into the document language, tie-breaking classification | Built-in rules and translator; untranslatable text is flagged, never guessed |
+| Local voice-language check (`requirements-voice.txt`, `VOICE_LID`) | Detects which language was actually spoken from the audio and re-transcribes in that language | Transcript checks and the language selector only |
+| WeasyPrint (in the Docker image) | Server-side PDF | **Print / Save as PDF** from the browser, same A4 document |
+| Persistent disk (`PETITION_DB` on a disk) | Saved petitions survive restarts and redeploys | History is temporary (`HISTORY_TEMPORARY=1`) or off (`PETITION_DB=`) |
+
 ```
 Citizen: "ನಮ್ಮ ಊರಿನಲ್ಲಿ ಬೀದಿ ದೀಪ ಕೆಲಸ ಮಾಡುತ್ತಿಲ್ಲ. ನಾನು ದೂರು ಸಲ್ಲಿಸಬೇಕು."
 Co-pilot: "ನಿಮ್ಮ ದೂರನ್ನು ಸಿದ್ಧಪಡಿಸಲು ಸಹಾಯ ಮಾಡುತ್ತೇನೆ. ದಯವಿಟ್ಟು ನಿಮ್ಮ ಪೂರ್ಣ ಹೆಸರನ್ನು ತಿಳಿಸಿ."
@@ -42,9 +76,17 @@ docker compose up --build
 
 ### Deploying online
 
-**Vercel (frontend) + Render (backend):** see **[docs/DEPLOYMENT_AND_PROJECT_REPORT.md](docs/DEPLOYMENT_AND_PROJECT_REPORT.md)**
-(`frontend/vercel.json`, `render.yaml`). The backend keeps the saved petitions on a Render persistent disk and needs
-no access code (the history is open to everyone, see above); the frontend finds it through `VITE_API_BASE`.
+**Vercel (frontend) + Render (backend)**, as used for the live demo. Full guide:
+**[docs/DEPLOYMENT_AND_PROJECT_REPORT.md](docs/DEPLOYMENT_AND_PROJECT_REPORT.md)**.
+
+* **Frontend (Vercel):** root directory `frontend`, configured by `frontend/vercel.json`. Set `VITE_API_BASE` to `https://<render-service>.onrender.com/api`; it is a build-time value, so redeploy after changing it.
+* **Backend (Render, Docker):** root directory `backend`, health check `/api/health`. Set:
+  * `CORS_ORIGINS`: the exact Vercel URL.
+  * `VOICE_LID_THREADS=1`.
+  * `HISTORY_TEMPORARY=1` on the free plan.
+  * Optionally `VOICE_LID_MODEL=tiny` and `OPENAI_API_KEY`.
+* **No access code:** the API is open, so anyone with the link can use the app and see the saved petitions.
+* **Free plan vs paid:** Render's free plan has no persistent disk, so saved petitions are lost on restart or redeploy. `render.yaml` is a Blueprint for the paid Starter plan with a 1 GB disk, which keeps them.
 
 **Alternative, one server:** [DEPLOY.md](DEPLOY.md): one Linux server with Docker, `docker-compose.prod.yml` adds Caddy in front (automatic HTTPS
 certificate, one password for the whole site because the saved petitions have no login of their own). The database
@@ -91,7 +133,11 @@ PDF generation needs WeasyPrint's Pango/GTK libraries. These are installed in th
 | `VOICE_LID` | No | `1` | Spoken-language detection for the microphone (local Whisper model, no key). `0` = off. Also a Docker build argument: `VOICE_LID=0 docker compose up --build` builds a smaller image without it. |
 | `VOICE_LID_MODEL` | No | `base` | `tiny` (75 MB, fastest), `base` (140 MB) or `small` (460 MB, about 6× slower on CPU). |
 | `VOICE_LID_THRESHOLDS` | No | `en=0.75,hi=0.9,kn=0.85` | Confidence needed to switch the conversation to that language. |
+| `VOICE_LID_THREADS` | No | CPU-based | CPU threads for the voice-language model. Use `1` on small hosts (Render). |
 | `PETITION_DB` | No | `backend/data/petitions.db` (Docker: `/srv/data/petitions.db`) | Saved petitions (SQLite). Empty = saving and history off. |
+| `HISTORY_TEMPORARY` | No | `0` | `1` on hosts without a persistent disk: the history says its petitions are temporary instead of "Saved on this computer". |
+| `CORS_ORIGINS` | No | `http://localhost:5173,http://localhost:3000` | Sites allowed to call the API directly (comma-separated). On Vercel + Render: the exact Vercel URL. |
+| `VITE_API_BASE` | No (frontend, build time) | `/api` | Backend address when the frontend is hosted separately, e.g. `https://<service>.onrender.com/api`. Never put a secret in a `VITE_` variable. |
 
 Check your key and model: `curl "http://localhost:3000/api/health?deep=true"`.
 
@@ -203,7 +249,7 @@ FastAPI backend (Python 3.13)
   |- /api/preview    HTML preview + language issues  |  /api/pdf  approval- and language-gated A4 PDF (WeasyPrint + Noto fonts)
 ```
 
-Two containers, no database. A case lives in the browser; a draft is kept in `localStorage` so a refresh does not lose it. The backend is stateless and stores no audio or case data.
+Two containers (or Vercel + Render online). A case in progress is kept in the browser's `localStorage`, so a refresh does not lose it. It is also saved on the server in a small SQLite database (`backend/app/store.py`, `/api/petitions`) for the saved-petitions history. Audio is never stored.
 
 ### Downstream dependencies
 
@@ -219,10 +265,16 @@ Two containers, no database. A case lives in the browser; a draft is kept in `lo
 ```bash
 docker compose run --rm backend python -m pytest -q     # or: cd backend && pip install -r requirements.txt && pytest
 cd frontend && npm test                                  # voice layer, installable app, API errors (Node's own test runner)
+cd frontend && npm run build                             # production build
 ```
+
+Last run (30 Nov 2026, Windows, outside Docker): **backend 235 passed, 13 skipped** (PDF and voice-model tests that need system libraries or the optional model), **frontend 46 passed**, build OK.
 
 **CI:** `.github/workflows/ci.yml` runs the backend tests, the frontend tests and build, and checks that the Docker setup builds, on every push and pull request. It needs no API key or secret.
 
+* `test_access.py`: the API works without any access code, cross-site calls from the allowed origin work, other origins are refused, and API responses are never cached.
+* `test_personal_details.py`: names and phone numbers captured safely from speech in all three languages.
+* `frontend/tests/mic.test.mjs`: microphone permission states and recording clean-up.
 * `test_petitions.py`: saved petitions (create, update, list, delete, survives a new connection, invalid input, saving switched off).
 * `frontend/tests/pwa.test.mjs`: install button logic (browser prompt, dismissal, success only on `appinstalled`, installed-app detection), the service worker's rules (never caches `/api/` or POSTs, network-first page, offline page, old versions removed) and the manifest and icon sizes. `frontend/tests/api.test.mjs`: clear messages when the connection or the backend is down, timeouts.
 * `frontend/tests/speech.test.mjs`: recognition in the given language, no hang when the recording never starts, immediate cancel, errors reported not thrown, continuous listening restarts without losing text, nothing spoken unless asked, missing text-to-speech voice, yes / no in three languages. Browser speech APIs are replaced by fakes, so these test the app's handling, not the browser's recognition.
@@ -260,14 +312,54 @@ Outside Docker on Windows, the 9 PDF-rendering tests are skipped because WeasyPr
 * Re-transcribing a recording needs Chrome / Edge 135+; elsewhere the citizen repeats once after a switch. A spoken reply ends at the first pause (as before), so a long answer with a pause may be cut short.
 * Recognition quality for Kannada and in noisy rooms varies, which is why every number and name is read back and every field is editable.
 * **Speech recognition is the browser's:** Chrome and Edge send the audio to their own online service (no internet, no recognition; Firefox has none). One recognition language must be set before anyone speaks; the language is identified from the voice afterwards by the local check.
-* Saved petitions are for one machine and its writers: there are no user accounts or access control, so anyone who can open the app can see the history. Do not expose a server with real data publicly without adding a login.
+* Saved petitions have **no user accounts or access control**: anyone who can open the app can see and delete the history. That includes the public demo, where the history is also temporary (Render free plan). Do not use real citizens' data there, and add a real login before any real deployment.
+* The free Render backend sleeps when idle, so the first request after a pause is slow. Voice-language checks are slower on its small CPU than on a PC.
 * Tamil and Telugu, multi-writer accounts and offline speech recognition are not built yet.
 * The app prepares documents; it does not give legal advice.
+
+## Future endeavours
+
+Planned next steps, roughly in order of priority.
+
+**Trust and safety (before real citizen data)**
+* **Real writer accounts:** a proper login (not a demo picker) with roles for petition writer, supervisor and admin. Each writer sees only their own petitions, and an audit log records who opened, changed or deleted one.
+* A **data-retention policy:** petitions deleted automatically after a set time, encrypted backups, and a documented restore.
+* **Legal review** of the Hindi and Kannada wording, questions and translation tables by native-speaking advocates and petition writers.
+* A security review, **rate limiting** (especially on AI calls), and a CSP narrowed to the exact backend URL.
+
+**Languages and voice**
+* **More Indian languages:** Tamil, Telugu, Marathi, Bengali and Malayalam first.
+* **Indian speech services as optional providers** (for example Bhashini, Sarvam or Gnani), each switched on by its own key, with the browser and typing kept as the clearly labelled fallback.
+* Tune the voice-language check on **a reviewed set of real recordings** (real voices, dialects, Indian-accented English, noisy rooms), not only synthetic speech.
+* Number words beyond the basics (for example "one hundred and twelve" in Kannada and Hindi), and spoken read-back with natural Indian voices for citizens who cannot read the screen.
+
+**Documents and workflow**
+* **More document types:** RTI applications, income / caste / residence certificate requests, police complaints, pension and ration-card applications, land-record corrections.
+* **Office-specific templates** per district and department, with the right office suggested from the citizen's address.
+* **Document scanning (OCR)** of Aadhaar, ration cards and old certificates to pre-fill names and addresses, with consent.
+* Digital signature / e-sign, **QR verification** of the document ID, and submission to government portals where they allow it.
+* **WhatsApp, SMS or Telegram updates** that send the finished PDF and the application status to the citizen, with the delivery status saved on the petition.
+
+**Offline and scale**
+* **Offline-first drafts:** cases saved in the browser (IndexedDB) and uploaded when the connection returns, with retries that never create a duplicate petition.
+* A **persistent, managed database** (PostgreSQL) and an always-on backend, so history survives redeploys and nothing sleeps.
+* A **dashboard for NGOs and Common Service Centre operators:** petitions per day, languages and document types, with CSV export and print.
+* **Search the history by voice or text** in any of the three languages ("show Ravi's affidavit from last week").
+* Uptime monitoring, and a keyless Docker smoke test in CI against the running app.
+
+## More
+
+* [DEPLOY.md](DEPLOY.md): one-server deployment with HTTPS and a password.
+* [docs/DEPLOYMENT_AND_PROJECT_REPORT.md](docs/DEPLOYMENT_AND_PROJECT_REPORT.md): Vercel + Render deployment, environment variables, security, rollback.
+* [docs/VIDEO_SCRIPT_AND_CHECKLIST.md](docs/VIDEO_SCRIPT_AND_CHECKLIST.md): the demo video script and checklist.
+* [docs/Petition_Copilot_Target_Architecture.pdf](docs/Petition_Copilot_Target_Architecture.pdf): target architecture.
 
 ## Repository layout
 
 ```
 docker-compose.yml          one command start
+docker-compose.prod.yml     one-server deployment with Caddy (HTTPS + password), see DEPLOY.md
+render.yaml                 Render Blueprint for the backend (paid plan with a disk)
 .env.example                configuration template (copy to .env; .env is git-ignored)
 run_backend.bat             Windows: start the backend dev server (port 8000)
 run_frontend.bat            Windows: start the frontend dev server (port 5173)
@@ -280,9 +372,13 @@ backend/app/
   llm.py                    OpenAI calls: extraction, classification, document wording
   render.py                 legal wording per language, HTML and PDF
   validate.py               numbers, phones, ages, PIN codes, relations (code, not the model)
+  voice.py                  local spoken-language check (faster-whisper)
+  store.py                  saved petitions (SQLite)
+  models.py                 API request / response models
   samples.py                sample stories (one per document and language)
-backend/tests/              pytest suite (test_api, test_language, test_doclang)
-frontend/src/               App.jsx (flow) | speech.js (voice layer) | install.js (installable app) | components.jsx | styles.css
+backend/tests/              pytest suite (api, language, doclang, voice, petitions, personal details, access)
+frontend/src/               App.jsx (flow) | api.js (backend calls) | speech.js (voice layer) | mic.js (microphone permission) | install.js (installable app) | components.jsx | styles.css
 frontend/public/            manifest.webmanifest, sw.js (service worker), icons/
-docs/                       architecture notes
+frontend/vercel.json        Vercel build settings, routing and security headers
+docs/                       deployment report, architecture PDF, demo video script
 ```
