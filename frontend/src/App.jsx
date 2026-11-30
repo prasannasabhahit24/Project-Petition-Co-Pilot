@@ -1139,17 +1139,11 @@ export default function App() {
       <header className="top">
         <div className="brand"><span className="logo" aria-hidden>🎙</span><div><b>Petition Co-Pilot</b><small>Voice-first drafting for petition writers</small></div></div>
         <Stepper stage={stage} />
-        <span className={`mode ${demo ? 'demo' : 'live'}`} title={demo ? 'Runs fully on this computer: no API key or internet AI service needed' : 'Optional OpenAI extraction is active'}>
-          {demo ? 'Local mode · no API key needed' : `Live AI · ${cfg.model}`}
-        </span>
         <InstallButton />
       </header>
       {busy && <div className="busy" role="status"><span className="spin" />{busy}</div>}
 
       <main>
-        {demo && stage !== 'setup' && (
-          <div className="banner info">Local mode: everything runs on this computer, with no API key. Language and document type are detected, the details the co-pilot recognises are filled in, and the rest is asked as questions. Values it cannot translate into the document language are marked for the writer to rewrite. (An OpenAI key is optional and only adds free-form extraction and translation.)</div>
-        )}
         {(stage === 'capture' || stage === 'readback') && speech.speechSupported && <MicPanel state={micPerm} busy={micAsking} onRequest={retryMic} inCase />}
         {appUpdated && (
           <div className="banner info" role="status" data-testid="app-updated">A new version of Petition Co-Pilot is ready. Reload to use it{stage === 'setup' ? '' : ' when this petition is finished'}.
