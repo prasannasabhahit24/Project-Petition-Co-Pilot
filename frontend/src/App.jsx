@@ -16,6 +16,8 @@ const newPetitionId = () => (window.crypto && crypto.randomUUID ? crypto.randomU
 const STATUS_LABEL = { draft: 'Draft', confirmed: 'Confirmed by citizen', approved: 'Approved, PDF made' }
 
 const LAST_LANG_KEY = 'petition-copilot-last-lang'
+// The voice language check runs on the server's CPU (~0.5-1.5 s). Past this the recogniser's text is used as is.
+const VOICE_CHECK_TIMEOUT_MS = 15000
 
 // Browser speech recognition cannot detect the language by itself: it transcribes in the one language it is set to.
 // So it needs a starting language, which is only a guess (shown as "detecting", never as a choice): the language
@@ -62,6 +64,7 @@ export default function App() {
   const storyConf = useRef(null)
   const [interim, setInterim] = useState('')
   const [micOn, setMicOn] = useState(false)
+  const [micReady, setMicReady] = useState(false) // the story microphone is really capturing (not just switched on)
   const contRef = useRef(null)
 
   // dialogue
@@ -195,11 +198,15 @@ export default function App() {
     }
   }
 
+  /** onStart for a listen: show "Listening" once the microphone captures (unless that run was cancelled meanwhile). */
+  const readyFor = (token, set) => () => { if (token == null || token === runRef.current) set('listening') }
+
   /** What to tell the writer when the browser's speech recognition fails. What was heard is always kept. */
   const micErrorText = (e) => {
     if (e === 'not-allowed' || e === 'service-not-allowed') return 'The microphone is blocked. Allow it in the browser address bar (or the system privacy settings), or type instead. Nothing already entered is lost.'
     if (e === 'network') return 'Speech recognition needs an internet connection: Chrome and Edge send the audio to their own online speech service. What was heard so far is kept. Type instead, or press the microphone again when online.'
     if (e === 'audio-capture') return 'No microphone was found, or another app is using it. What was heard so far is kept. Connect a microphone or type instead.'
+    if (e === 'busy') return 'The microphone keeps stopping: another tab or app may be using speech recognition. Close it, then press the microphone again, or type instead. What was heard so far is kept.'
     if (e === 'language-not-supported') return 'This browser cannot recognise speech in this language. Pick another language under the text box, or type instead.'
     return `Speech recognition stopped (${e}). What was heard so far is kept. Press the microphone again, or type instead.`
   }
@@ -251,8 +258,8 @@ export default function App() {
   async function askLangByVoice(token) {
     const l = langConfirmRef.current
     if (!l || !speech.speechSupported) return
-    setQStatus('listening') // the question is shown in the banner (read aloud only on request)
-    const r = await hear(token, { onInterim: setHeard }, false)
+    setQStatus('starting') // the question is shown in the banner (read aloud only on request)
+    const r = await hear(token, { onInterim: setHeard, onStart: readyFor(token, setQStatus) }, false)
     if (token !== runRef.current || !r.text) return
     const verdict = speech.classify(r.text, Object.values(cfg.yes_words).flat(), Object.values(cfg.no_words).flat())
     if (verdict) answerLangConfirm(verdict === 'yes')
@@ -279,10 +286,11 @@ export default function App() {
     let v
     try {
       v = await getJSON('/voice/language', {
-        audio_b64: r.audio ? await speech.blobToBase64(r.audio) : '', recognizer_language: recLang, transcript: r.text || '',
+        // only the start of a long recording is sent: the server judges the first 30 s of speech
+        audio_b64: r.audio ? await speech.blobToBase64(r.audio.head || r.audio) : '', recognizer_language: recLang, transcript: r.text || '',
         stt_confidence: r.confidence ?? null, preferred_language: preferredLang(),
-      })
-    } catch { return r } // the check is best effort: without it the recogniser's text is used as before
+      }, undefined, { timeoutMs: VOICE_CHECK_TIMEOUT_MS })
+    } catch { return r } // the check is best effort (also on a timeout): without it the recogniser's text is used as before
     if (token != null && token !== runRef.current) return null
     if (v.action === 'keep') {
       if (v.available && v.language) setLangNote(`Voice: ${cfg.langs[v.language]}`)
@@ -299,6 +307,9 @@ export default function App() {
       ? `Voice: ${cfg.langs[v.language]} detected (${Math.round(v.confidence * 100)}%), continuing in ${cfg.langs[v.language]}`
       : `${cfg.langs[v.language]} recognised from the words, continuing in ${cfg.langs[v.language]}`)
     setHeard('')
+    // a recording that hit its length limit misses the end of what was said: transcribing it again would drop
+    // those words silently, so the citizen is asked to say it again (the recogniser is now in the right language)
+    if (r.audio && r.audio.truncated) return { repeat: 'lang_switched_repeat' }
     const again = await speech.transcribeAudio(r.audio, cfg.speech_lang[v.language], { onInterim: setHeard })
     if (token != null && token !== runRef.current) return null
     if (!again.text) return { repeat: 'lang_switched_repeat' } // this browser cannot re-transcribe: ask once more
@@ -307,7 +318,7 @@ export default function App() {
       const v2 = await getJSON('/voice/language', {
         audio_result: v.audio_result || null, recognizer_language: v.language, transcript: again.text,
         stt_confidence: again.confidence ?? null, preferred_language: preferredLang(),
-      })
+      }, undefined, { timeoutMs: VOICE_CHECK_TIMEOUT_MS })
       if (v2.action !== 'keep') return { repeat: 'lang_unclear' }
     } catch { /* keep the re-transcription */ }
     if (token != null && token !== runRef.current) return null
@@ -454,8 +465,8 @@ export default function App() {
     if (speech.speechSupported && !interruptRef.current) {
       for (let attempt = 0; attempt < 2; attempt++) {
         if (token !== runRef.current) return null
-        setQStatus('listening')
-        let r = await hear(token, { onInterim: setHeard, capture: voiceCheck() })
+        setQStatus('starting') // "Listening" only once the microphone really captures (first words are not lost)
+        let r = await hear(token, { onInterim: setHeard, onStart: readyFor(token, setQStatus), capture: voiceCheck() })
         if (token !== runRef.current) return null
         if (interruptRef.current) break
         if (['not-allowed', 'service-not-allowed', 'network', 'audio-capture', 'language-not-supported'].includes(r.error)) {
@@ -494,8 +505,8 @@ export default function App() {
     if (!tb) return
     setRepeatMsg('')
     setHeard('')
-    setQStatus('listening')
-    let r = await hear(null, { onInterim: setHeard, capture: voiceCheck() }, false)
+    setQStatus('starting')
+    let r = await hear(null, { onInterim: setHeard, onStart: readyFor(null, setQStatus), capture: voiceCheck() }, false)
     let again = 'repeat'
     if ((r.audio && r.error === 'no-speech') || r.text) {
       setQStatus('checking')
@@ -516,7 +527,7 @@ export default function App() {
   function interrupt(kind) {
     if (typeBox) { if (kind === 'skip') typeBox.resolve({ skip: true }); return }
     if (interruptRef.current === 'external' && answerRef.current) { // the card is waiting on the main microphone
-      if (contRef.current) contRef.current.stop()
+      if (contRef.current) { contRef.current.cancel(); contRef.current = null } // also releases the recording
       setMicOn(false)
       setInterim('')
       if (kind === 'skip') answerRef.current.resolve({ skip: true })
@@ -620,8 +631,11 @@ export default function App() {
       speech.stopListening()
       setQStatus('')
     } else cancelRun() // nothing is spoken: the microphone just starts listening
+    if (contRef.current) contRef.current.cancel() // never two microphone sessions (and recordings) at once
+    setMicReady(false)
     const c = speech.createContinuous(sl(), {
       capture: voiceCheck(),
+      onStart: () => { if (contRef.current === c) setMicReady(true) },
       onText: (t, conf) => {
         setStory((s) => (s + ' ' + t).trim())
         if (conf != null) storyConf.current = storyConf.current == null ? conf : Math.min(storyConf.current, conf)
@@ -629,6 +643,7 @@ export default function App() {
       },
       onInterim: setInterim,
       onError: (e) => {
+        if (contRef.current === c) contRef.current = null
         setMicOn(false)
         setNotice(micErrorText(e))
       },
@@ -722,7 +737,7 @@ export default function App() {
 
   /** Listen during read-back; the reply is language-checked unless it is a plain yes / no. */
   async function listenChecked(token) {
-    const r = await hear(token, { onInterim: setHeard, capture: voiceCheck() }, false)
+    const r = await hear(token, { onInterim: setHeard, onStart: readyFor(token, setRbStatus), capture: voiceCheck() }, false)
     if (token !== runRef.current || !r.text) return r
     const verdict = r.text && speech.classify(r.text, Object.values(cfg.yes_words).flat(), Object.values(cfg.no_words).flat())
     if (verdict) return r // "yes" / "haan" / "ಹೌದು" are recognised in any language
@@ -732,7 +747,7 @@ export default function App() {
   }
 
   async function listenForConfirmation(token, tries) {
-    setRbStatus('listening')
+    setRbStatus('starting')
     setHeard('')
     const r = await listenChecked(token)
     if (token !== runRef.current) return
@@ -746,7 +761,16 @@ export default function App() {
     }
     // accept yes / no in any of the languages: people often answer "haan" or "ok" whatever they spoke before
     const verdict = speech.classify(r.text, Object.values(cfg.yes_words).flat(), Object.values(cfg.no_words).flat())
-    if (verdict === 'yes') return confirmAll()
+    if (verdict === 'yes') {
+      const sp = spec0()
+      const missing = sp ? sp.fields.filter((f) => f.required && !(fieldsRef.current[f.key] && fieldsRef.current[f.key].value)) : []
+      if (missing.length) { // a card was emptied during the read-back: never confirm an incomplete petition
+        setRbStatus('')
+        setNotice('Some required details are still empty. Fill them in the cards, then read again.')
+        return
+      }
+      return confirmAll()
+    }
     if (verdict === 'no') {
       setRepeatMsg(msg('what_change')) // shown, not spoken
       return listenForCorrection(token)
@@ -756,7 +780,7 @@ export default function App() {
 
   async function listenForCorrection(token) {
     if (token !== runRef.current) return
-    setRbStatus('listening')
+    setRbStatus('starting')
     const r = await listenChecked(token)
     if (token !== runRef.current) return
     if (!r.text) { setRbStatus(''); if (r.error === 'language') setRepeatMsg(msg('lang_unclear')); return }
@@ -886,7 +910,7 @@ export default function App() {
   function newCase() {
     cancelRun()
     petitionIdRef.current = null; loadedRef.current = null; setSaveState('')
-    if (contRef.current) contRef.current.stop()
+    if (contRef.current) { contRef.current.cancel(); contRef.current = null } // microphone and recording off at once
     try { localStorage.removeItem(DRAFT_KEY) } catch { /* ignore */ }
     if (pdf) URL.revokeObjectURL(pdf.url)
     setFields({}); fieldsRef.current = {}
@@ -1094,11 +1118,11 @@ export default function App() {
                       <span className="tag" lang={L} data-testid="lang-tag">{autoLang && !langDetected ? 'Language: detecting from the voice' : `${cfg.langs[L]}${langDetected ? ' · detected' : ' · selected'}`}</span>
                     </div>
                     <textarea className="story" lang={L} rows={6} value={story} data-testid="story"
-                      placeholder={micOn ? 'Listening… speak now' : 'Press the microphone and speak, or type / paste here. You can fix any word before the fields are filled.'}
+                      placeholder={micOn ? (micReady ? 'Listening… speak now' : 'Starting the microphone… wait a moment') : 'Press the microphone and speak, or type / paste here. You can fix any word before the fields are filled.'}
                       onChange={(e) => setStory(e.target.value)} />
                     {interim && <div className="interim" lang={L}>{interim}…</div>}
                     {repeatMsg && !question && <div className="repeat" lang={L} data-testid="story-repeat">{repeatMsg}</div>}
-                    {micOn && !interim && <div className="hint" data-testid="mic-status">🎙 Listening: speak now. It stops by itself after a short pause, or press “Stop and fill fields”.</div>}
+                    {micOn && !interim && <div className="hint" data-testid="mic-status">{micReady ? '🎙 Listening: speak now. It stops by itself after a short pause, or press “Stop and fill fields”.' : '🎙 Starting the microphone… start speaking when it says “Listening”.'}</div>}
                     <div className="row">
                       <button className={`mic ${micOn ? 'on' : ''}`} onClick={micOn ? stopMicAndProcess : startMic} aria-pressed={micOn} data-testid="mic">
                         <span aria-hidden>{micOn ? '■' : '🎙'}</span>
@@ -1132,7 +1156,7 @@ export default function App() {
                       <div className="chead">
                         <h2>{question.key === '_doc_lang' ? 'Document language' : question.choice ? 'Which document?' : `Question ${followups} of up to ${cfg.rules.max_followups}`}</h2>
                         {ttsSupportedBtn(() => [question.ack, question.text].filter(Boolean).join(' '), 'question-speak')}
-                        <span className={`pill ${qStatus}`}>{qStatus === 'speaking' ? '🔊 Asking' : qStatus === 'listening' ? '🎙 Listening' : qStatus === 'checking' ? '🌐 Checking the language' : qStatus === 'typing' ? '⌨ Type the answer' : ''}</span>
+                        <span className={`pill ${qStatus}`}>{qStatus === 'speaking' ? '🔊 Asking' : qStatus === 'starting' ? '🎙 Starting the microphone…' : qStatus === 'listening' ? '🎙 Listening' : qStatus === 'checking' ? '🌐 Checking the language' : qStatus === 'typing' ? '⌨ Type the answer' : ''}</span>
                       </div>
                       {question.ack && <div className="ack" lang={L} data-testid="ack">{question.ack}</div>}
                       <div className="bigq" lang={L}>{question.text}</div>
@@ -1153,7 +1177,7 @@ export default function App() {
                             onChange={(e) => setTypeBox({ ...typeBox, value: e.target.value })}
                             onKeyDown={(e) => { if (e.key === 'Enter' && typeBox.value.trim()) typeBox.resolve({ text: typeBox.value.trim(), conf: null }) }} />
                           <button className="btn primary" disabled={!typeBox.value.trim()} onClick={() => typeBox.resolve({ text: typeBox.value.trim(), conf: null })} data-testid="answer-use">Use this answer</button>
-                          <button className="btn" onClick={listenAgain} disabled={qStatus === 'listening'} data-testid="answer-listen">🎙 Listen again</button>
+                          <button className="btn" onClick={listenAgain} disabled={qStatus === 'listening' || qStatus === 'starting'} data-testid="answer-listen">🎙 Listen again</button>
                           <button className="btn ghost" onClick={() => typeBox.resolve({ skip: true })} data-testid="answer-skip">Skip / not applicable</button>
                         </div>
                       ) : (
@@ -1172,7 +1196,7 @@ export default function App() {
                   <div className="chead">
                     <h2>Read back to the citizen</h2>
                     {ttsSupportedBtn(() => readback.text, 'readback-speak')}
-                    <span className={`pill ${rbStatus}`}>{rbStatus === 'speaking' ? '🔊 Reading' : rbStatus === 'listening' ? '🎙 Listening for yes / no' : ''}</span>
+                    <span className={`pill ${rbStatus}`}>{rbStatus === 'speaking' ? '🔊 Reading' : rbStatus === 'starting' ? '🎙 Starting the microphone…' : rbStatus === 'listening' ? '🎙 Listening for yes / no' : ''}</span>
                   </div>
                   <p className="say" lang={L}>{msg('intro_readback')}</p>
                   <ul className="rblines" lang={L}>

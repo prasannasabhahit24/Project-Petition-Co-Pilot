@@ -193,3 +193,89 @@ def test_model_silence_and_short_clips(model):
 def test_model_rejects_non_audio(model):
     with pytest.raises(voice.BadAudio):
         voice.identify(b"this is not audio")
+
+
+# ---------------------------------------------------------------- speech detection inside a clip (numpy only)
+def _bursts(level, seconds, lead=0.0, rate=16000):
+    """Speech-like signal: 150 ms noise bursts at `level` RMS with 100 ms gaps, after `lead` s of near silence."""
+    np = pytest.importorskip("numpy")
+    rng = np.random.default_rng(1)
+    t = np.arange(int(seconds * rate)) / rate
+    on = ((t % 0.25) < 0.15).astype(np.float32)
+    sig = rng.normal(0, level, t.size).astype(np.float32) * on
+    quiet = rng.normal(0, 0.0002, int(lead * rate)).astype(np.float32)  # a real microphone is never all zeros
+    return np.concatenate([quiet, sig])
+
+
+def test_quiet_speaker_is_not_silence():
+    # measured with a synthesised voice: speech peaking at -30 dBFS was called "silence" by the whole-clip RMS
+    assert voice._speech_span(_bursts(0.005, 3.0)) is not None
+
+
+def test_hiss_and_zeros_are_silence():
+    np = pytest.importorskip("numpy")
+    assert voice._speech_span(np.zeros(16000 * 3, dtype=np.float32)) is None
+    hiss = np.random.default_rng(2).normal(0, 0.003, 16000 * 3).astype(np.float32)  # steady fan / line noise
+    assert voice._speech_span(hiss) is None
+
+
+def test_leading_silence_is_trimmed_before_the_check():
+    span = voice._speech_span(_bursts(0.05, 2.0, lead=5.0))
+    assert span is not None
+    assert 4.7 * 16000 <= span[0] <= 5.0 * 16000  # starts at the speech (with ~0.2 s of context)
+    assert (span[1] - span[0]) / 16000 < 2.5
+
+
+def test_a_request_does_not_wait_for_a_model_that_is_still_loading(monkeypatch):
+    monkeypatch.setattr(voice, "_model", None)
+    monkeypatch.setattr(voice, "_error", None)
+    assert voice._lock.acquire(blocking=False)  # the start-up preload / first-run download holds the lock
+    try:
+        import time
+        t = time.time()
+        assert voice._load(wait=False) is None
+        assert time.time() - t < 0.5
+        with pytest.raises(voice.VoiceUnavailable):
+            voice.identify(b"anything")
+    finally:
+        voice._lock.release()
+
+
+def _wav(samples) -> bytes:
+    np = pytest.importorskip("numpy")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes((np.clip(samples, -1, 1) * 32767).astype(np.int16).tobytes())
+    return buf.getvalue()
+
+
+def test_model_judges_speech_duration_not_clip_length(model):
+    # 6 s of quiet then 0.6 s of sound: too short to judge, although the clip is 6.6 s long
+    r = voice.identify(_wav(_bursts(0.05, 0.6, lead=6.0)))
+    assert r["reason"] == "too_short" and r["duration"] < 1.5
+
+
+def test_model_reads_browser_opus_recordings(model):
+    # what Chrome's MediaRecorder sends: WebM / Opus at 48 kHz, also cut off mid-stream (truncated upload)
+    av = pytest.importorskip("av")
+    np = pytest.importorskip("numpy")
+    buf = io.BytesIO()
+    with av.open(buf, "w", format="webm") as out:
+        st = out.add_stream("libopus", rate=48000)
+        st.layout = "mono"
+        sig = (np.repeat(_bursts(0.1, 3.0), 3) * 32767).astype(np.int16).reshape(1, -1)  # 48 kHz
+        fr = av.AudioFrame.from_ndarray(sig, format="s16", layout="mono")
+        fr.sample_rate = 48000
+        rs = av.AudioResampler(format=st.format.name, layout="mono", rate=48000)
+        for f in rs.resample(fr) + rs.resample(None):
+            for p in st.encode(f):
+                out.mux(p)
+        for p in st.encode(None):
+            out.mux(p)
+    data = buf.getvalue()
+    full = voice._decode(data)
+    assert abs(len(full) / 16000 - 3.0) < 0.1  # decoded at 16 kHz, full length: no speed / pitch change
+    assert len(voice._decode(data[: len(data) // 2])) / 16000 > 1.0  # a cut-off recording still decodes

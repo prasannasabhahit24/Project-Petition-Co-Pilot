@@ -27,18 +27,24 @@ SUPPORTED = ("en", "hi", "kn")
 # Whisper reports spoken Hindi as Urdu quite often: the two are the same spoken language.
 _MERGE = {"ur": "hi"}
 RATE = 16000
+MAX_SECONDS = 60  # decoded at most (Whisper judges 30 s of speech; leading silence is trimmed first)
 
 _model = None
 _error: Optional[str] = None
 _lock = threading.Lock()
 
 
-def _load():
-    """Load the model once (thread-safe). Returns it, or None with _error set."""
+def _load(wait: bool = True):
+    """Load the model once (thread-safe). Returns it, or None with _error set.
+
+    wait=False (a request): while another thread is still loading (the start-up preload, or a first-run
+    download of the model) return None at once instead of holding the citizen's utterance for that long."""
     global _model, _error
     if _model is not None or _error is not None:
         return _model
-    with _lock:
+    if not _lock.acquire(blocking=wait):
+        return None  # still loading in another thread
+    try:
         if _model is not None or _error is not None:
             return _model
         if not config.VOICE_LID:
@@ -63,6 +69,8 @@ def _load():
                 return None
         log.info("voice language-ID model %s loaded in %.1fs", config.VOICE_LID_MODEL, time.time() - t)
         return _model
+    finally:
+        _lock.release()
 
 
 def preload() -> None:
@@ -108,8 +116,10 @@ def _decode(data: bytes):
                 for f in res.resample(frame):
                     chunks.append(f.to_ndarray().reshape(-1))
                     n += chunks[-1].size
-                if n > 30 * RATE:  # only the first 30 s are used
+                if n > MAX_SECONDS * RATE:  # enough for the check (leading silence is trimmed later)
                     break
+            for f in res.resample(None):  # flush: the last few milliseconds held inside the resampler
+                chunks.append(f.to_ndarray().reshape(-1))
     except Exception as e:  # not audio / unsupported container; a cut-off end is fine once audio was read
         if not chunks:
             raise BadAudio(str(e)) from e
@@ -118,24 +128,54 @@ def _decode(data: bytes):
     return np.concatenate(chunks).astype(np.float32) / 32768.0
 
 
+FRAME = int(0.02 * RATE)  # 20 ms energy frames
+SPEECH_FLOOR = 0.0015  # frame RMS (full scale = 1.0): measured speech peaks at -30 dBFS still give ~0.005
+MIN_VOICED_SECONDS = 0.3
+
+
+def _speech_span(audio):
+    """(start, end) sample indices of the speech in the clip, or None when there is none (silence / hiss only).
+
+    Judged per 20 ms frame, not on the whole clip: a quiet speaker, or a long recording that is mostly pauses,
+    has a low average level although the speech in it is clear (whole-clip RMS called -30 dBFS speech "silence").
+    A frame is voiced when it is above an absolute floor and clearly above the clip's own noise floor."""
+    import numpy as np
+    n = len(audio) // FRAME
+    if n == 0:
+        return None
+    rms = np.sqrt(np.mean(np.square(audio[: n * FRAME].reshape(n, FRAME)), axis=1))
+    voiced = rms > max(SPEECH_FLOOR, 3.0 * float(np.percentile(rms, 10)))
+    if voiced.sum() * FRAME < MIN_VOICED_SECONDS * RATE:
+        return None
+    idx = np.flatnonzero(voiced)
+    pad = int(0.2 * RATE)  # keep a little context around the speech
+    return max(0, idx[0] * FRAME - pad), min(len(audio), (idx[-1] + 1) * FRAME + pad)
+
+
 def identify(data: bytes) -> dict:
     """Which supported language is spoken in this audio clip (webm/ogg/mp4/wav/mp3 bytes)?
 
     Returns language (or None), confidence (share of the supported languages, 0..1), confident (bool),
     duration (s) and reason when no language is given ("too_short", "silence", "other_language").
     """
-    model = _load()
+    model = _load(wait=False)
     if model is None:
-        raise VoiceUnavailable(_error or "voice language ID is not available")
-    import numpy as np
+        raise VoiceUnavailable(_error or "voice language ID is still loading")
 
     audio = _decode(data)
     duration = len(audio) / RATE
     out = {"language": None, "confidence": 0.0, "confident": False, "duration": round(duration, 2)}
     if duration < config.VOICE_LID_MIN_SECONDS:
         return {**out, "reason": "too_short"}
-    if float(np.sqrt(np.mean(np.square(audio[: 30 * RATE])))) < 0.003:
+    span = _speech_span(audio)
+    if span is None:
         return {**out, "reason": "silence"}
+    # Judge only the speech: leading / trailing silence (the citizen started late, or paused before "stop")
+    # dilutes Whisper's first 30 s window. The reported duration is the speech, which is what the rules weigh.
+    audio = audio[span[0]: span[1]]
+    out["duration"] = round(len(audio) / RATE, 2)
+    if len(audio) / RATE < config.VOICE_LID_MIN_SECONDS:
+        return {**out, "reason": "too_short"}
 
     _, _, probs = model.detect_language(audio=audio[: 30 * RATE])
     ours: dict[str, float] = {}
