@@ -7,9 +7,11 @@ anywhere. PETITION_DB sets its path; PETITION_DB="" switches saving off.
 
 Every petition belongs to one session (`owner`: the SHA-256 hash of the browser's session secret, never the secret
 itself). Every read, update and delete is limited to the caller's own rows: another session's petition is treated
-exactly like one that does not exist. Rows saved before owners existed have none and are visible to nobody.
+exactly like one that does not exist. Rows saved before owners existed have none: nobody could ever open them again,
+so they are deleted when the database is first opened (they hold personal details that would otherwise linger).
 """
 import json
+import logging
 import sqlite3
 from contextlib import contextmanager
 import threading
@@ -20,6 +22,7 @@ from typing import Optional
 
 from . import config
 
+log = logging.getLogger("petition")
 STATUSES = ("draft", "confirmed", "approved")
 _lock = threading.Lock()
 _ready: set[str] = set()
@@ -61,10 +64,13 @@ def _connect() -> sqlite3.Connection:
         with _lock:
             con.executescript(_SCHEMA)
             cols = {r[1] for r in con.execute("PRAGMA table_info(petitions)")}
-            if "owner" not in cols:  # a database from before sessions: its rows get no owner (hidden from all)
+            if "owner" not in cols:  # a database from before sessions
                 con.execute("ALTER TABLE petitions ADD COLUMN owner TEXT")
             con.execute(_INDEX)
+            gone = con.execute("DELETE FROM petitions WHERE owner IS NULL OR owner = ''").rowcount
             con.commit()
+            if gone:
+                log.info("deleted %d saved petition(s) from before sessions (no owner)", gone)
             _ready.add(path)
     return con
 

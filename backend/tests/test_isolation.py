@@ -117,19 +117,34 @@ def test_the_secret_itself_is_never_stored(db):
     assert token not in db.read_bytes().decode("latin-1")
 
 
-def test_petitions_saved_before_sessions_are_visible_to_nobody(db, alice):
+def test_petitions_saved_before_sessions_are_deleted(db, alice):
     with sqlite3.connect(db) as con:  # the old table: no owner column
         con.executescript("""CREATE TABLE petitions (id TEXT PRIMARY KEY, created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL, status TEXT NOT NULL, doc_type TEXT, language TEXT, doc_language TEXT,
             title TEXT NOT NULL DEFAULT '', data TEXT NOT NULL);
             INSERT INTO petitions VALUES ('old1', '2026-01-01', '2026-01-01', 'draft', 'govt_application', 'kn',
             'kn', 'Old Name', '{"fields": {}}');""")
-    assert alice.get("/api/petitions").json() == []
+    assert alice.get("/api/petitions").json() == []  # first use upgrades the table and removes ownerless rows
     assert alice.get("/api/petitions/old1").status_code == 404
-    assert alice.put("/api/petitions/old1", json={"data": case("Takeover")}).status_code == 404
-    assert alice.delete("/api/petitions/old1").status_code == 404
     with sqlite3.connect(db) as con:
-        assert con.execute("SELECT title FROM petitions WHERE id = 'old1'").fetchone()[0] == "Old Name"
+        assert con.execute("SELECT COUNT(*) FROM petitions").fetchone()[0] == 0
+    # the id is free again: reusing it creates a new petition for the caller, nothing of the old one comes back
+    r = alice.put("/api/petitions/old1", json={"data": case("Ravi Kumar")}).json()
+    assert r["title"] == "Ravi Kumar" and r["created_at"] != "2026-01-01"
+
+
+def test_cleanup_keeps_every_owned_petition(db, alice, bob):
+    a = alice.post("/api/petitions", json={"data": case("Ravi Kumar")}).json()["id"]
+    b = bob.post("/api/petitions", json={"data": case("Asha Devi")}).json()["id"]
+    from app import store
+    store._ready.clear()  # a server restart: the cleanup runs again on the next open
+    with sqlite3.connect(db) as con:
+        con.execute("INSERT INTO petitions (id, created_at, updated_at, status, title, data) "
+                    "VALUES ('legacy', 'x', 'x', 'draft', 'Old', '{}')")
+    assert [p["id"] for p in alice.get("/api/petitions").json()] == [a]
+    assert [p["id"] for p in bob.get("/api/petitions").json()] == [b]
+    with sqlite3.connect(db) as con:
+        assert sorted(r[0] for r in con.execute("SELECT id FROM petitions")) == sorted([a, b])
 
 
 def test_petition_responses_are_never_cached(alice):
