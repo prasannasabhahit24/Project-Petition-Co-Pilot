@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { api, getJSON, setAccessCode } from './api'
+import { api, getJSON } from './api'
 import * as speech from './speech'
 import { FieldCard, InstallButton, MicPanel, Stepper } from './components.jsx'
 import { micStateFromRecognition, micSupport, queryMic, requestMic, watchMic } from './mic'
@@ -41,13 +41,9 @@ function guessLang() {
 export default function App() {
   const [cfg, setCfg] = useState(null)
   const [fatal, setFatal] = useState('')
-  const [needAccess, setNeedAccess] = useState(null) // the server needs its access code: '' | 'wrong'
-  const [accessInput, setAccessInput] = useState('')
-  /** First request: the app's configuration. A server with an access code answers ACCESS_REQUIRED until it is given. */
-  function loadConfig(entered) {
-    getJSON('/config').then((c) => { setNeedAccess(null); setFatal(''); setCfg(c) }).catch((e) => {
-      if (e.code === 'ACCESS_REQUIRED') { setAccessCode(''); setNeedAccess(entered ? 'wrong' : '') } else setFatal(e.message)
-    })
+  /** First request: the app's configuration. */
+  function loadConfig() {
+    getJSON('/config').then((c) => { setFatal(''); setCfg(c) }).catch((e) => setFatal(e.message))
   }
   const [stage, setStage] = useState('setup') // setup | capture | readback | review
   const [setup, setSetup] = useState(defaultSetup)
@@ -1117,19 +1113,6 @@ export default function App() {
     </button>
   ) : null)
 
-  if (needAccess !== null) { // the server is protected by an access code: asked once, kept on this device
-    const submit = (e) => { e.preventDefault(); if (accessInput.trim()) { setAccessCode(accessInput.trim()); loadConfig(true) } }
-    return (
-      <div className="center"><form className="card" onSubmit={submit} data-testid="access">
-        <h2>Petition Co-Pilot</h2>
-        <p>Enter the access code you were given. It protects the saved petitions, which contain personal details.</p>
-        <input type="password" autoComplete="current-password" value={accessInput} onChange={(e) => setAccessInput(e.target.value)}
-          aria-label="Access code" data-testid="access-code" />
-        {needAccess === 'wrong' && <p className="msg err" role="alert">That access code is not right.</p>}
-        <div className="row"><button className="btn primary" disabled={!accessInput.trim()} data-testid="access-submit">Continue</button></div>
-      </form></div>
-    )
-  }
   if (fatal) {
     const local = ['localhost', '127.0.0.1'].includes(window.location.hostname)
     return (

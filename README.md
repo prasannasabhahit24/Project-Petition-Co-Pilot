@@ -43,8 +43,8 @@ docker compose up --build
 ### Deploying online
 
 **Vercel (frontend) + Render (backend):** see **[docs/DEPLOYMENT_AND_PROJECT_REPORT.md](docs/DEPLOYMENT_AND_PROJECT_REPORT.md)**
-(`frontend/vercel.json`, `render.yaml`). The backend keeps the saved petitions on a Render persistent disk and is
-protected by an access code (`ACCESS_CODE`); the frontend finds it through `VITE_API_BASE`.
+(`frontend/vercel.json`, `render.yaml`). The backend keeps the saved petitions on a Render persistent disk and needs
+no access code (the history is open to everyone, see above); the frontend finds it through `VITE_API_BASE`.
 
 **Alternative, one server:** [DEPLOY.md](DEPLOY.md): one Linux server with Docker, `docker-compose.prod.yml` adds Caddy in front (automatic HTTPS
 certificate, one password for the whole site because the saved petitions have no login of their own). The database

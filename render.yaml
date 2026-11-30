@@ -22,8 +22,6 @@ services:
     envVars:
       - key: PETITION_DB
         value: /srv/data/petitions.db
-      - key: ACCESS_CODE        # protects the API (saved petitions hold personal details); random, shown in the dashboard
-        generateValue: true
       - key: CORS_ORIGINS       # the Vercel site, e.g. https://petition-copilot.vercel.app (asked for on first deploy)
         sync: false
       - key: OPENAI_API_KEY     # optional; empty = local mode, no AI service (asked for on first deploy)

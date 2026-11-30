@@ -6,21 +6,10 @@
 const ENV = (typeof import.meta !== 'undefined' && import.meta.env) || {}
 export const API_BASE = String(ENV.VITE_API_BASE || '/api').replace(/\/+$/, '')
 
-// The backend's access code (ACCESS_CODE on the server), entered once on this device. Sent with every request.
-const ACCESS_KEY = 'petition-copilot-access-code'
-export function getAccessCode() {
-  try { return localStorage.getItem(ACCESS_KEY) || '' } catch { return '' }
-}
-export function setAccessCode(code) {
-  try { if (code) localStorage.setItem(ACCESS_KEY, code); else localStorage.removeItem(ACCESS_KEY) } catch { /* private mode */ }
-}
-
 export async function api(path, body, method, { timeoutMs } = {}) {
   const ctl = timeoutMs && typeof AbortController !== 'undefined' ? new AbortController() : null
   const timer = ctl ? setTimeout(() => ctl.abort(), timeoutMs) : null
   const headers = {}
-  const code = getAccessCode()
-  if (code) headers['X-Access-Code'] = code
   const opts = body === undefined ? (method ? { method, headers } : { headers }) : {
     method: method || 'POST',
     headers: { ...headers, 'Content-Type': 'application/json' },
